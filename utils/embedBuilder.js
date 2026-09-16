@@ -152,6 +152,7 @@ class AnnouncementEmbedBuilder {
 
     if (isValidUrl(url)) embed.setURL(url);
     if (isValidUrl(image)) embed.setImage(image);
+    if (isValidUrl(thumbnail)) embed.setThumbnail(thumbnail);
     if (fields.length > 0) {
       const formattedFields = fields.map(f => {
         const isLongOrTimestamp = (f.value || '').includes('<t:') || (f.value || '').length > 25;
@@ -281,7 +282,7 @@ class AnnouncementEmbedBuilder {
         { name: '📢 Canal Destino', value: channelName, inline: true },
         { name: '🔔 Mención', value: mentionText, inline: true },
         { name: '🎨 Color', value: themeName, inline: true },
-        { name: '📌 Campos Extra', value: `${fieldsCount} de 3`, inline: true },
+        { name: '📌 Campos Extra', value: `${fieldsCount} de 2`, inline: true },
         { name: '💾 Plantilla', value: templateName, inline: true }
       )
       .setFooter({

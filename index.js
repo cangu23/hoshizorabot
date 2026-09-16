@@ -2,9 +2,11 @@ const { Client, GatewayIntentBits, Events, ModalBuilder, TextInputBuilder, TextI
 const config = require('./config');
 const embedBuilder = require('./utils/embedBuilder');
 const { texts } = require('./utils/embedBuilder');
+const keepAlive = require('./keepAlive');
+const { registerAgentWorker } = require('./modules/agentWorker');
 
 const client = new Client({
-  intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildMessages, GatewayIntentBits.MessageContent]
+  intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildMessages, GatewayIntentBits.MessageContent, GatewayIntentBits.GuildMembers]
 });
 
 const fs = require('fs');
@@ -70,6 +72,7 @@ function getDefaultState(userId) {
     image: null,
     thumbnail: null,
     footer: null,
+    url: null,
     fields: [],
     templateName: 'Ninguna'
   };
@@ -127,7 +130,8 @@ function autoFormatMarkdown(text) {
 
   const keywords = ['Atención', 'Importante', 'Fecha', 'Hora', 'Lugar', 'Canal', 'Premios', 'Recompensas', 'Reglas', 'Requisitos', 'Staff', 'Nota', 'Aviso', 'Sorteo', 'Evento'];
   keywords.forEach(word => {
-    const regex = new RegExp(`(?<!\\*)\\b(${word})\\b(?!\\*)`, 'gi');
+    // Matches the word only if NOT already surrounded by ** (avoids ****word****)
+    const regex = new RegExp(`(?<!\\*\\*)\\b(${word})\\b(?!\\*\\*)`, 'gi');
     formatted = formatted.replace(regex, '**$1**');
   });
 
@@ -142,11 +146,12 @@ function getUserState(userId) {
 }
 
 function buildEmbed(data, lang) {
-  const o = {
+    const o = {
     title: data.title || 'Título del Anuncio',
     description: data.description || 'Descripción del anuncio...',
     image: data.image,
     thumbnail: data.thumbnail,
+    url: data.url,
     footer: data.footer,
     fields: data.fields || [],
     color: data.color,
@@ -187,10 +192,10 @@ function buildDashboardComponents(state, lang = 'es') {
     .setCustomId('db_mention')
     .setPlaceholder('🔔 Seleccionar Mención...')
     .addOptions([
-      { label: '📢 @everyone', description: 'Notificar a todos los miembros', value: 'everyone' },
-      { label: '🔔 @here', description: 'Notificar a miembros conectados', value: 'here' },
-      { label: '🎭 Mencionar Rol del Servidor', description: 'Seleccionar un rol de la lista', value: 'role' },
-      { label: '❌ Sin Mención', description: 'Sin pings', value: 'none' }
+      { label: '📢 @everyone', description: 'Notificar a todos los miembros', value: 'everyone', default: state.mention === '@everyone' },
+      { label: '🔔 @here', description: 'Notificar a miembros conectados', value: 'here', default: state.mention === '@here' },
+      { label: '🎭 Mencionar Rol del Servidor', description: 'Seleccionar un rol de la lista', value: 'role', default: state.mention != null && state.mention.startsWith('<@&') },
+      { label: '❌ Sin Mención', description: 'Sin pings', value: 'none', default: state.mention === null }
     ]);
 
   // 4. Theme / Color Select
@@ -251,7 +256,7 @@ function buildContentModal(state, lang = 'es') {
 
   const descInput = new TextInputBuilder()
     .setCustomId('d')
-    .setLabel('Descripción / Mensaje (Soporta **Negritas**)')
+    .setLabel('Descripción / Mensaje (Soporta **Negritas** y [Enlaces](url))')
     .setPlaceholder('Ej: **¡ATENCIÓN!**\n> Comunicado oficial.\n\n• **Lugar**: Voz #1')
     .setStyle(TextInputStyle.Paragraph)
     .setRequired(true)
@@ -261,6 +266,9 @@ function buildContentModal(state, lang = 'es') {
   modal.addComponents(
     new ActionRowBuilder().addComponents(titleInput),
     new ActionRowBuilder().addComponents(descInput),
+    new ActionRowBuilder().addComponents(
+      new TextInputBuilder().setCustomId('url').setLabel('URL Enlace (opcional, título clicable)').setPlaceholder('https://ejemplo.com').setStyle(TextInputStyle.Short).setValue(state.url || '').setRequired(false)
+    ),
     new ActionRowBuilder().addComponents(
       new TextInputBuilder().setCustomId('img').setLabel('URL Imagen Grande (opcional)').setPlaceholder('https://ejemplo.com/imagen.png').setStyle(TextInputStyle.Short).setValue(state.image || '').setRequired(false)
     ),
@@ -532,6 +540,7 @@ client.on(Events.InteractionCreate, async interaction => {
       const state = getUserState(interaction.user.id);
       state.title = interaction.fields.getTextInputValue('t');
       state.description = interaction.fields.getTextInputValue('d');
+      state.url = (interaction.fields.getTextInputValue('url') || '').trim() || null;
       state.image = (interaction.fields.getTextInputValue('img') || '').trim() || null;
       state.thumbnail = (interaction.fields.getTextInputValue('thumb') || '').trim() || null;
       state.footer = (interaction.fields.getTextInputValue('ft') || '').trim() || null;
@@ -656,9 +665,14 @@ client.on(Events.InteractionCreate, async interaction => {
         } catch (_) {}
       }
 
+      // Save values before reset for the success embed
+      const usedMention = state.mention;
+      const usedThemeName = state.themeName;
+
       // Reset content draft so future /hz or return starts 100% fresh!
       state.title = '';
       state.description = '';
+      state.url = null;
       state.image = null;
       state.thumbnail = null;
       state.footer = null;
@@ -674,8 +688,8 @@ client.on(Events.InteractionCreate, async interaction => {
         .setDescription(`Tu anuncio ha sido enviado y publicado correctamente en el canal <#${channel.id}>.`)
         .addFields(
           { name: '📢 Canal Destino', value: `<#${channel.id}>`, inline: true },
-          { name: '🔔 Mención Utilizada', value: state.mention || 'Sin mención', inline: true },
-          { name: '🎨 Tema / Color', value: state.themeName || '🔵 Azul', inline: true }
+          { name: '🔔 Mención Utilizada', value: usedMention || 'Sin mención', inline: true },
+          { name: '🎨 Tema / Color', value: usedThemeName || '🔵 Azul', inline: true }
         )
         .setFooter({ text: '✨ Presiona el botón abajo si deseas volver al panel de control para editar o publicar otro' })
         .setTimestamp();
@@ -711,7 +725,6 @@ client.on(Events.InteractionCreate, async interaction => {
         components: []
       });
     }
-
   } catch (error) {
     console.error('Error en interacción:', error);
     try {
@@ -722,5 +735,12 @@ client.on(Events.InteractionCreate, async interaction => {
   }
 });
 
+// Worker del protocolo CHRISTEND-AGENT v1: recibe órdenes de Christend
+registerAgentWorker(client, buildEmbed);
+
 client.on(Events.Error, error => console.error('Error cliente:', error.message));
+
+// Iniciar keep-alive HTTP server para mantener el bot activo en Render
+keepAlive();
+
 client.login(config.token);

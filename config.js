@@ -3,6 +3,10 @@ require('dotenv').config();
 module.exports = {
   token: process.env.DISCORD_TOKEN,
   clientId: process.env.CLIENT_ID,
+  bot: {
+    footerText: '✨ Hoshizora Announcement Bot',
+    badge: '📢'
+  },
   channels: {
     command: process.env.COMMAND_CHANNEL || '1466445473509412876',
     announcement: process.env.ANNOUNCEMENT_CHANNEL || '1544419408829612042', // default fallback
@@ -15,8 +19,6 @@ module.exports = {
     primary: '#00D4FF',
     secondary: '#FF00FF',
     success: '#00FF00',
-    warning: '#FFAA00',
-    error: '#FF0000',
     premium: '#FFD700'
   },
   themes: {
