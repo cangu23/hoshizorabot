@@ -738,6 +738,15 @@ client.on(Events.InteractionCreate, async interaction => {
 // Worker del protocolo CHRISTEND-AGENT v1: recibe órdenes de Christend
 registerAgentWorker(client, buildEmbed);
 
+// Error Prevention Listeners
+process.on('unhandledRejection', error => {
+  console.error('Unhandled promise rejection:', error);
+});
+
+process.on('uncaughtException', error => {
+  console.error('Uncaught exception:', error);
+});
+
 client.on(Events.Error, error => console.error('Error cliente:', error.message));
 
 // Iniciar keep-alive HTTP server para mantener el bot activo en Render

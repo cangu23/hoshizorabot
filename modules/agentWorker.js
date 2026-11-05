@@ -55,9 +55,8 @@ function registerAgentWorker(client, buildEmbedFn) {
       console.error('agentWorker error:', err.message);
     }
   });
-}
 
-async function ejecutarOrden(message, orden) {
+  async function ejecutarOrden(message, orden) {
   const confirmar = async (estado, detalle) => {
     const respuesta = JSON.stringify({
       protocolo: PROTOCOLO,
@@ -153,6 +152,7 @@ async function ejecutarOrden(message, orden) {
       try { await targetRole.setMentionable(false); } catch (_) {}
     }
   }
+}
 }
 
 module.exports = { registerAgentWorker };
