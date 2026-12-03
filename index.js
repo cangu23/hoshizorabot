@@ -1,3 +1,5 @@
+const fs = require('fs');
+const path = require('path');
 const {
   Client,
   GatewayIntentBits,
@@ -13,25 +15,47 @@ const {
   ButtonStyle,
   StringSelectMenuBuilder,
   ChannelSelectMenuBuilder,
+  EmbedBuilder,
   MessageFlags
 } = require('discord.js');
 const config = require('./config');
 const { commands } = require('./deploy-commands');
 const embedBuilder = require('./utils/embedBuilder');
-const { texts } = require('./utils/embedBuilder');
+const {
+  isValidHttpUrl,
+  parseToDiscordTimestamp,
+  parseScheduleTime,
+  autoFormatMarkdown,
+  parseUrlOrButton
+} = require('./utils/formatting');
+const {
+  addScheduled,
+  listScheduled,
+  removeScheduled,
+  startScheduler
+} = require('./utils/scheduler');
 const keepAlive = require('./keepAlive');
 const { registerAgentWorker } = require('./modules/agentWorker');
 
 const client = new Client({
-  intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildMessages, GatewayIntentBits.MessageContent, GatewayIntentBits.GuildMembers]
+  intents: [
+    GatewayIntentBits.Guilds,
+    GatewayIntentBits.GuildMessages,
+    GatewayIntentBits.MessageContent,
+    GatewayIntentBits.GuildMembers
+  ]
 });
 
-const fs = require('fs');
-const path = require('path');
 const DRAFTS_FILE = path.join(__dirname, 'drafts.json');
-
-// User State Map for Dashboard V2
 const userState = new Map();
+
+function getBotIcon() {
+  try {
+    return client.user ? client.user.displayAvatarURL() : null;
+  } catch {
+    return null;
+  }
+}
 
 function loadDrafts() {
   try {
@@ -60,29 +84,13 @@ function saveDrafts() {
   }
 }
 
-client.once(Events.ClientReady, async c => {
-  console.log(`✅ Bot listo! Conectado como ${c.user.tag}`);
-  c.user.setActivity('📢 /hz · Anuncios del Gremio', { type: ActivityType.Watching });
-  loadDrafts();
-  try {
-    const { REST, Routes } = require('discord.js');
-    const rest = new REST({ version: '10' }).setToken(config.token);
-    await rest.put(Routes.applicationCommands(config.clientId), {
-      body: commands
-    });
-    console.log('✅ Comandos registrados (/hz, /anuncio)!');
-  } catch (error) {
-    console.error('Error comandos:', error.message);
-  }
-});
-
-function getDefaultState(userId) {
+function getDefaultState() {
   return {
     lang: 'es',
     targetChannel: config.channels.announcements.hoshizora,
     mention: '@everyone',
-    color: config.colors.primary,
-    themeName: '🔵 Azul',
+    color: config.colors.stellar || config.colors.primary,
+    themeName: '✦ Violeta Estelar',
     type: 'promotional',
     title: '',
     description: '',
@@ -90,80 +98,35 @@ function getDefaultState(userId) {
     thumbnail: null,
     footer: null,
     url: null,
+    buttonText: null,
+    buttonUrl: null,
     fields: [],
     templateName: 'Ninguna'
   };
 }
 
-function parseToDiscordTimestamp(input) {
-  if (!input) return input;
-  const str = input.trim();
-
-  // If input is already in Discord timestamp format <t:12345:F>
-  if (/<t:\d+:[a-zA-Z]>/.test(str)) {
-    return str;
-  }
-
-  // Match DD/MM/YYYY HH:MM or DD/MM/YYYY
-  const dmyMatch = str.match(/^(\d{1,2})[\/\-](\d{1,2})[\/\-](\d{4})(?:\s+(\d{1,2}):(\d{2})(?::(\d{2}))?)?$/);
-  if (dmyMatch) {
-    const day = parseInt(dmyMatch[1], 10);
-    const month = parseInt(dmyMatch[2], 10) - 1;
-    const year = parseInt(dmyMatch[3], 10);
-    const hour = dmyMatch[4] ? parseInt(dmyMatch[4], 10) : 0;
-    const min = dmyMatch[5] ? parseInt(dmyMatch[5], 10) : 0;
-    const sec = dmyMatch[6] ? parseInt(dmyMatch[6], 10) : 0;
-
-    const date = new Date(year, month, day, hour, min, sec);
-    if (!isNaN(date.getTime())) {
-      const unix = Math.floor(date.getTime() / 1000);
-      return `<t:${unix}:F> • <t:${unix}:R>`;
-    }
-  }
-
-  // Match YYYY-MM-DD HH:MM or YYYY-MM-DD
-  const ymdMatch = str.match(/^(\d{4})[\/\-](\d{1,2})[\/\-](\d{1,2})(?:\s+(\d{1,2}):(\d{2})(?::(\d{2}))?)?$/);
-  if (ymdMatch) {
-    const year = parseInt(ymdMatch[1], 10);
-    const month = parseInt(ymdMatch[2], 10) - 1;
-    const day = parseInt(ymdMatch[3], 10);
-    const hour = ymdMatch[4] ? parseInt(ymdMatch[4], 10) : 0;
-    const min = ymdMatch[5] ? parseInt(ymdMatch[5], 10) : 0;
-    const sec = ymdMatch[6] ? parseInt(ymdMatch[6], 10) : 0;
-
-    const date = new Date(year, month, day, hour, min, sec);
-    if (!isNaN(date.getTime())) {
-      const unix = Math.floor(date.getTime() / 1000);
-      return `<t:${unix}:F> • <t:${unix}:R>`;
-    }
-  }
-
-  return str;
-}
-
-function autoFormatMarkdown(text) {
-  if (!text) return text;
-  let formatted = text;
-
-  const keywords = ['Atención', 'Importante', 'Fecha', 'Hora', 'Lugar', 'Canal', 'Premios', 'Recompensas', 'Reglas', 'Requisitos', 'Staff', 'Nota', 'Aviso', 'Sorteo', 'Evento'];
-  keywords.forEach(word => {
-    // Matches the word only if NOT already surrounded by ** (avoids ****word****)
-    const regex = new RegExp(`(?<!\\*\\*)\\b(${word})\\b(?!\\*\\*)`, 'gi');
-    formatted = formatted.replace(regex, '**$1**');
-  });
-
-  return formatted;
+function resetDraftContent(state) {
+  state.title = '';
+  state.description = '';
+  state.url = null;
+  state.image = null;
+  state.thumbnail = null;
+  state.footer = null;
+  state.buttonText = null;
+  state.buttonUrl = null;
+  state.fields = [];
+  state.templateName = 'Ninguna';
 }
 
 function getUserState(userId) {
   if (!userState.has(userId)) {
-    userState.set(userId, getDefaultState(userId));
+    userState.set(userId, getDefaultState());
   }
   return userState.get(userId);
 }
 
-function buildEmbed(data, lang) {
-    const o = {
+function buildEmbed(data, lang = 'es') {
+  const o = {
     title: data.title || 'Título del Anuncio',
     description: data.description || 'Descripción del anuncio...',
     image: data.image,
@@ -172,6 +135,7 @@ function buildEmbed(data, lang) {
     footer: data.footer,
     fields: data.fields || [],
     color: data.color,
+    botIcon: data.botIcon || getBotIcon(),
     lang
   };
   if (data.type === 'promotional') return embedBuilder.createPromotional(o);
@@ -220,8 +184,9 @@ async function publishAnnouncementToChannel(guild, channelId, state, lang = 'es'
     };
   }
 
-  if (guild && typeof channel.permissionsFor === 'function') {
-    const me = guild.members.me || await guild.members.fetchMe().catch(() => null);
+  const targetGuild = guild || channel.guild || null;
+  if (targetGuild && typeof channel.permissionsFor === 'function') {
+    const me = targetGuild.members.me || await targetGuild.members.fetchMe().catch(() => null);
     if (me) {
       const perms = channel.permissionsFor(me);
       const missing = [];
@@ -237,13 +202,12 @@ async function publishAnnouncementToChannel(guild, channelId, state, lang = 'es'
     }
   }
 
-  // Check if mentioning a specific role that is not mentionable and temporarily toggle it
   let targetRole = null;
   let toggledMentionable = false;
-  if (state.mention && state.mention.startsWith('<@&') && guild) {
+  if (state.mention && state.mention.startsWith('<@&') && targetGuild) {
     const roleId = state.mention.replace(/[<@&>]/g, '');
     try {
-      targetRole = guild.roles.cache.get(roleId) || await guild.roles.fetch(roleId);
+      targetRole = targetGuild.roles.cache.get(roleId) || await targetGuild.roles.fetch(roleId);
     } catch (_) {}
     if (targetRole && !targetRole.mentionable) {
       try {
@@ -261,6 +225,10 @@ async function publishAnnouncementToChannel(guild, channelId, state, lang = 'es'
   };
   if (state.mention) {
     sendOptions.content = state.mention;
+  }
+  const linkRow = embedBuilder.buildLinkButtonRow(state);
+  if (linkRow) {
+    sendOptions.components = [linkRow];
   }
 
   try {
@@ -281,18 +249,16 @@ async function publishAnnouncementToChannel(guild, channelId, state, lang = 'es'
 }
 
 function buildDashboardComponents(state, lang = 'es', guild = null) {
-  // 1. Type Select
   const typeSelect = new StringSelectMenuBuilder()
     .setCustomId('db_type')
     .setPlaceholder('📌 Seleccionar Tipo de Anuncio...')
     .addOptions([
-      { label: '🎯 Promocional', description: 'Anuncios promocionales y publicitarios', value: 'promotional', default: state.type === 'promotional' },
-      { label: '🎪 Evento', description: 'Eventos de gremio, torneos o reuniones', value: 'event', default: state.type === 'event' },
-      { label: '📋 Noticias', description: 'Noticias, actualizaciones e información del staff', value: 'news', default: state.type === 'news' },
-      { label: '⭐ Especial', description: 'Anuncios especiales de alta importancia', value: 'special', default: state.type === 'special' }
+      { label: '🎯 Promocional', description: 'Anuncios promocionales y visuales', value: 'promotional', default: state.type === 'promotional' },
+      { label: '🎪 Evento', description: 'Eventos del gremio, torneos o reuniones', value: 'event', default: state.type === 'event' },
+      { label: '📋 Noticias', description: 'Noticias e información oficial del staff', value: 'news', default: state.type === 'news' },
+      { label: '⭐ Especial', description: 'Anuncios especiales (Maid Café / Destacados)', value: 'special', default: state.type === 'special' }
     ]);
 
-  // 2. Native Channel Select (permite elegir CUALQUIER canal de texto o anuncios del servidor)
   const channelSelect = new ChannelSelectMenuBuilder()
     .setCustomId('db_channel')
     .setPlaceholder('📢 Seleccionar Canal Destino...')
@@ -306,41 +272,39 @@ function buildDashboardComponents(state, lang = 'es', guild = null) {
     }
   }
 
-  // 3. Mention Select
   const mentionSelect = new StringSelectMenuBuilder()
     .setCustomId('db_mention')
     .setPlaceholder('🔔 Seleccionar Mención...')
     .addOptions([
       { label: '📢 @everyone', description: 'Notificar a todos los miembros', value: 'everyone', default: state.mention === '@everyone' },
       { label: '🔔 @here', description: 'Notificar a miembros conectados', value: 'here', default: state.mention === '@here' },
-      { label: '🎭 Mencionar Rol del Servidor', description: 'Seleccionar un rol de la lista', value: 'role', default: state.mention != null && state.mention.startsWith('<@&') },
-      { label: '❌ Sin Mención', description: 'Sin pings', value: 'none', default: state.mention === null }
+      { label: '🎭 Mencionar Rol del Servidor', description: 'Seleccionar un rol específico', value: 'role', default: state.mention != null && state.mention.startsWith('<@&') },
+      { label: '❌ Sin Mención', description: 'Publicar sin pings', value: 'none', default: state.mention === null }
     ]);
 
-  // 4. Theme / Color Select
+  const themeOptions = Object.entries(config.themes).map(([key, th]) => ({
+    label: th.name,
+    value: key,
+    default: state.color?.toLowerCase() === th.hex.toLowerCase()
+  }));
+  themeOptions.push({
+    label: '🎨 Código HEX Personalizado',
+    description: 'Ingresar código HEX (#8B5CF6)',
+    value: 'custom_hex',
+    default: false
+  });
+
   const themeSelect = new StringSelectMenuBuilder()
     .setCustomId('db_theme')
     .setPlaceholder('🎨 Seleccionar Color...')
-    .addOptions([
-      { label: '🔵 Azul', value: 'blue' },
-      { label: '🔴 Rojo', value: 'red' },
-      { label: '🟢 Verde', value: 'green' },
-      { label: '🟡 Amarillo', value: 'yellow' },
-      { label: '🟣 Morado', value: 'purple' },
-      { label: '💗 Rosa', value: 'pink' },
-      { label: '🟠 Naranja', value: 'orange' },
-      { label: '⚪ Blanco', value: 'white' },
-      { label: '🖤 Negro', value: 'black' },
-      { label: '🎨 Código HEX Personalizado', description: 'Ingresar código HEX de color (#00D4FF)', value: 'custom_hex' }
-    ]);
+    .addOptions(themeOptions.slice(0, 25));
 
-  // 5. Action Control Buttons
   const buttonsRow = new ActionRowBuilder().addComponents(
     new ButtonBuilder().setCustomId('db_btn_redact').setLabel('📝 Redactar').setStyle(ButtonStyle.Primary),
-    new ButtonBuilder().setCustomId('db_btn_format').setLabel('🎨 Formato Pro').setStyle(ButtonStyle.Secondary),
-    new ButtonBuilder().setCustomId('db_btn_fields').setLabel('📌 Campos / URL').setStyle(ButtonStyle.Secondary),
+    new ButtonBuilder().setCustomId('db_btn_format').setLabel('🎨 Plantillas y Más').setStyle(ButtonStyle.Secondary),
+    new ButtonBuilder().setCustomId('db_btn_fields').setLabel('📌 Campos / Botón').setStyle(ButtonStyle.Secondary),
     new ButtonBuilder().setCustomId('db_btn_send').setLabel('📤 Publicar').setStyle(ButtonStyle.Success),
-    new ButtonBuilder().setCustomId('db_btn_cancel').setLabel('❌ Cancelar').setStyle(ButtonStyle.Danger)
+    new ButtonBuilder().setCustomId('db_btn_cancel').setLabel('❌ Cerrar').setStyle(ButtonStyle.Danger)
   );
 
   return [
@@ -353,14 +317,14 @@ function buildDashboardComponents(state, lang = 'es', guild = null) {
 }
 
 function getDashboardEmbeds(state, lang = 'es') {
-  const embeds = [embedBuilder.createDashboard(state, lang)];
+  const embeds = [embedBuilder.createDashboard(state, lang, getBotIcon())];
   if (state.title || state.description) {
     embeds.push(buildEmbed(state, lang));
   }
   return embeds;
 }
 
-// Discord limita los Modals a un MÁXIMO de 5 ActionRows.
+// Discord limita Modals a un MÁXIMO de 5 ActionRows.
 function buildContentModal(state) {
   const modal = new ModalBuilder().setCustomId('db_modal_content').setTitle('Redactar Anuncio');
 
@@ -417,507 +381,843 @@ function buildContentModal(state) {
   return modal;
 }
 
-client.on(Events.InteractionCreate, async interaction => {
-  try {
-    // 1. Slash command /hz (Panel interactivo completo)
-    if (interaction.isChatInputCommand() && interaction.commandName === 'hz') {
-      if (!canUseAnnouncements(interaction)) {
-        return interaction.reply({
-          content: `❌ Necesitas permisos de Staff/Admin o usar este comando en <#${config.channels.command}>`,
-          flags: [MessageFlags.Ephemeral]
-        });
+function buildFieldsModal(state) {
+  const modal = new ModalBuilder().setCustomId('db_modal_fields').setTitle('Campos Extra y Botón');
+
+  const f1_name = state.fields?.[0] ? String(state.fields[0].name).slice(0, 256) : '';
+  const f1_val = state.fields?.[0] ? String(state.fields[0].value).slice(0, 1024) : '';
+  const f2_name = state.fields?.[1] ? String(state.fields[1].name).slice(0, 256) : '';
+  const f2_val = state.fields?.[1] ? String(state.fields[1].value).slice(0, 1024) : '';
+  const existingBtn = state.buttonText && state.buttonUrl
+    ? `${state.buttonText} | ${state.buttonUrl}`
+    : (state.url || '');
+
+  const f1t = new TextInputBuilder().setCustomId('f1_t').setLabel('Campo 1 - Nombre (ej: 📅 Fecha & Hora)').setStyle(TextInputStyle.Short).setRequired(false).setMaxLength(256);
+  if (f1_name) f1t.setValue(f1_name);
+
+  const f1v = new TextInputBuilder().setCustomId('f1_v').setLabel('Campo 1 - Valor (ej: 05/12/2026 20:00)').setStyle(TextInputStyle.Short).setRequired(false).setMaxLength(1024);
+  if (f1_val) f1v.setValue(f1_val);
+
+  const f2t = new TextInputBuilder().setCustomId('f2_t').setLabel('Campo 2 - Nombre (ej: 📍 Lugar)').setStyle(TextInputStyle.Short).setRequired(false).setMaxLength(256);
+  if (f2_name) f2t.setValue(f2_name);
+
+  const f2v = new TextInputBuilder().setCustomId('f2_v').setLabel('Campo 2 - Valor (ej: Voz Principal)').setStyle(TextInputStyle.Short).setRequired(false).setMaxLength(1024);
+  if (f2_val) f2v.setValue(f2_val);
+
+  const btnInput = new TextInputBuilder()
+    .setCustomId('btn')
+    .setLabel('Enlace o Botón (Texto | https://...)')
+    .setPlaceholder('https://... o "☕ Ir al Evento | https://..."')
+    .setStyle(TextInputStyle.Short)
+    .setRequired(false);
+  if (existingBtn) btnInput.setValue(String(existingBtn).slice(0, 4000));
+
+  modal.addComponents(
+    new ActionRowBuilder().addComponents(f1t),
+    new ActionRowBuilder().addComponents(f1v),
+    new ActionRowBuilder().addComponents(f2t),
+    new ActionRowBuilder().addComponents(f2v),
+    new ActionRowBuilder().addComponents(btnInput)
+  );
+  return modal;
+}
+
+function buildEditMessageModal(channelId, messageId, existingEmbed) {
+  const modal = new ModalBuilder()
+    .setCustomId(`db_modal_edit:${channelId}:${messageId}`)
+    .setTitle('Editar Anuncio Publicado');
+
+  const titleInput = new TextInputBuilder()
+    .setCustomId('t')
+    .setLabel('Título del Anuncio')
+    .setStyle(TextInputStyle.Short)
+    .setRequired(true)
+    .setMaxLength(256);
+  if (existingEmbed?.title) titleInput.setValue(String(existingEmbed.title).slice(0, 256));
+
+  const descInput = new TextInputBuilder()
+    .setCustomId('d')
+    .setLabel('Descripción / Mensaje')
+    .setStyle(TextInputStyle.Paragraph)
+    .setRequired(true)
+    .setMaxLength(4000);
+  if (existingEmbed?.description && existingEmbed.description !== '\u200b') {
+    descInput.setValue(String(existingEmbed.description).slice(0, 4000));
+  }
+
+  const imgInput = new TextInputBuilder()
+    .setCustomId('img')
+    .setLabel('URL Imagen Grande (opcional)')
+    .setStyle(TextInputStyle.Short)
+    .setRequired(false);
+  if (existingEmbed?.image?.url) imgInput.setValue(String(existingEmbed.image.url).slice(0, 4000));
+
+  const thumbInput = new TextInputBuilder()
+    .setCustomId('thumb')
+    .setLabel('URL Miniatura / Logo (opcional)')
+    .setStyle(TextInputStyle.Short)
+    .setRequired(false);
+  if (existingEmbed?.thumbnail?.url) thumbInput.setValue(String(existingEmbed.thumbnail.url).slice(0, 4000));
+
+  const footerInput = new TextInputBuilder()
+    .setCustomId('ft')
+    .setLabel('Texto Footer (opcional)')
+    .setStyle(TextInputStyle.Short)
+    .setRequired(false)
+    .setMaxLength(2048);
+  if (existingEmbed?.footer?.text) footerInput.setValue(String(existingEmbed.footer.text).slice(0, 2048));
+
+  modal.addComponents(
+    new ActionRowBuilder().addComponents(titleInput),
+    new ActionRowBuilder().addComponents(descInput),
+    new ActionRowBuilder().addComponents(imgInput),
+    new ActionRowBuilder().addComponents(thumbInput),
+    new ActionRowBuilder().addComponents(footerInput)
+  );
+  return modal;
+}
+
+function buildToolsView(state) {
+  const formatEmbed = new EmbedBuilder()
+    .setColor(state.color || config.colors.stellar)
+    .setTitle('🎨 Plantillas, Formato y Programación')
+    .setDescription(
+      'Carga una plantilla lista para **Hoshizora Maid / Gremio**, formatea negritas automáticamente o programa este anuncio para más tarde.\n\n' +
+      '**Atajos de Markdown en Discord:**\n' +
+      '• `**negrita**` · `*cursiva*` · `__subrayado__`\n' +
+      '• `# Título` · `> Cita destacada` · `[Texto](https://url)`'
+    )
+    .setFooter({ text: '✦ Selecciona una plantilla o herramienta abajo' });
+
+  const templateSelect = new StringSelectMenuBuilder()
+    .setCustomId('db_template')
+    .setPlaceholder('📑 Cargar una Plantilla Prearmada...')
+    .addOptions([
+      { label: '☕ Apertura Hoshizora Maid', description: 'Anuncio de apertura del Maid Café', value: 'maid_open' },
+      { label: '🎬 Directo / Colab', description: 'Aviso de transmisión especial del Gremio', value: 'stream' },
+      { label: '🎪 Evento del Gremio', description: 'Torneo, actividad o reunión comunitaria', value: 'event' },
+      { label: '📋 Comunicado de Staff', description: 'Aviso o actualización oficial', value: 'staff' },
+      { label: '🎁 Gran Sorteo', description: 'Sorteo con premios y fecha de cierre', value: 'giveaway' },
+      { label: '🛠️ Mantenimiento', description: 'Aviso técnico de mantenimiento', value: 'maintenance' }
+    ]);
+
+  const actionRow = new ActionRowBuilder().addComponents(
+    new ButtonBuilder().setCustomId('db_btn_auto_format').setLabel('✨ Auto-Negritas').setStyle(ButtonStyle.Success),
+    new ButtonBuilder().setCustomId('db_btn_schedule').setLabel('⏰ Programar').setStyle(ButtonStyle.Primary),
+    new ButtonBuilder().setCustomId('db_btn_clear_draft').setLabel('🧹 Limpiar Borrador').setStyle(ButtonStyle.Danger),
+    new ButtonBuilder().setCustomId('db_btn_return').setLabel('🔙 Volver al Panel').setStyle(ButtonStyle.Secondary)
+  );
+
+  return {
+    embeds: [formatEmbed],
+    components: [
+      new ActionRowBuilder().addComponents(templateSelect),
+      actionRow
+    ]
+  };
+}
+
+function registerHandlers() {
+  client.once(Events.ClientReady, async c => {
+    console.log(`✅ Bot listo! Conectado como ${c.user.tag}`);
+    c.user.setActivity('📢 /hz · /anuncio · Hoshizora Maid', { type: ActivityType.Watching });
+    loadDrafts();
+
+    startScheduler(async (job) => {
+      const guild = client.guilds.cache.get(job.guildId) || null;
+      const res = await publishAnnouncementToChannel(guild, job.channelId, job.state, job.state?.lang || 'es');
+      if (res.ok) {
+        console.log(`⏰ Anuncio programado ${job.id} publicado en #${res.channel.name}`);
+      } else {
+        console.error(`❌ Falló anuncio programado ${job.id}: ${res.error}`);
       }
-      const state = getUserState(interaction.user.id);
-      if (interaction.guild && !interaction.guild.channels.cache.has(state.targetChannel)) {
-        state.targetChannel = resolveDefaultChannelId(interaction.guild, interaction.channelId);
-      }
-      return interaction.reply({
-        embeds: getDashboardEmbeds(state, state.lang),
-        components: buildDashboardComponents(state, state.lang, interaction.guild),
-        flags: [MessageFlags.Ephemeral]
-      });
+    });
+
+    try {
+      const { REST, Routes } = require('discord.js');
+      const rest = new REST({ version: '10' }).setToken(config.token);
+      await rest.put(Routes.applicationCommands(config.clientId), { body: commands });
+      console.log('✅ Comandos registrados (/hz, /anuncio, /anuncios-programados y menús)!');
+    } catch (error) {
+      console.error('Error comandos:', error.message);
     }
+  });
 
-    // 1.2 Slash command /anuncio (Publicación directa rápida)
-    if (interaction.isChatInputCommand() && interaction.commandName === 'anuncio') {
-      if (!canUseAnnouncements(interaction)) {
-        return interaction.reply({
-          content: '❌ No tienes permisos para publicar anuncios.',
-          flags: [MessageFlags.Ephemeral]
-        });
-      }
-      await interaction.deferReply({ flags: [MessageFlags.Ephemeral] });
-
-      const titulo = interaction.options.getString('titulo', true);
-      const mensajeRaw = interaction.options.getString('mensaje', true);
-      const mensaje = mensajeRaw.replace(/\\n/g, '\n');
-      const canalOpt = interaction.options.getChannel('canal');
-      const mencionOpt = interaction.options.getString('mencion');
-      const tipoOpt = interaction.options.getString('tipo') || 'promotional';
-      const imagenOpt = interaction.options.getString('imagen');
-      const miniaturaOpt = interaction.options.getString('miniatura');
-      const footerOpt = interaction.options.getString('footer');
-
-      const targetChannelId = canalOpt
-        ? canalOpt.id
-        : resolveDefaultChannelId(interaction.guild, interaction.channelId);
-
-      let mention = null;
-      if (mencionOpt === 'everyone') mention = '@everyone';
-      else if (mencionOpt === 'here') mention = '@here';
-
-      const payloadState = {
-        lang: 'es',
-        type: tipoOpt,
-        title: titulo,
-        description: mensaje,
-        mention,
-        image: imagenOpt ? imagenOpt.trim() : null,
-        thumbnail: miniaturaOpt ? miniaturaOpt.trim() : null,
-        footer: footerOpt ? footerOpt.trim() : null,
-        url: null,
-        fields: [],
-        color: config.colors.primary
-      };
-
-      const res = await publishAnnouncementToChannel(interaction.guild, targetChannelId, payloadState, 'es');
-      if (!res.ok) {
-        return interaction.editReply({ content: res.error });
-      }
-      return interaction.editReply({
-        content: `✅ ¡Anuncio publicado en <#${res.channel.id}>! ([Ver mensaje](${res.sentMessage.url}))`
-      });
-    }
-
-    // 1.5 Type Change
-    if (interaction.isStringSelectMenu() && interaction.customId === 'db_type') {
-      const state = getUserState(interaction.user.id);
-      state.type = interaction.values[0];
-      saveDrafts();
-      return interaction.update({
-        embeds: getDashboardEmbeds(state, state.lang),
-        components: buildDashboardComponents(state, state.lang, interaction.guild)
-      });
-    }
-
-    // 2. Language Change
-    if (interaction.isStringSelectMenu() && interaction.customId === 'db_lang') {
-      const state = getUserState(interaction.user.id);
-      state.lang = interaction.values[0];
-      saveDrafts();
-      return interaction.update({
-        embeds: getDashboardEmbeds(state, state.lang),
-        components: buildDashboardComponents(state, state.lang, interaction.guild)
-      });
-    }
-
-    // 3. Channel Change (soporta ChannelSelectMenu y StringSelectMenu)
-    if ((interaction.isChannelSelectMenu() || interaction.isStringSelectMenu()) && interaction.customId === 'db_channel') {
-      const state = getUserState(interaction.user.id);
-      state.targetChannel = interaction.values[0];
-      saveDrafts();
-      return interaction.update({
-        embeds: getDashboardEmbeds(state, state.lang),
-        components: buildDashboardComponents(state, state.lang, interaction.guild)
-      });
-    }
-
-    // 4. Mention Change
-    if (interaction.isStringSelectMenu() && interaction.customId === 'db_mention') {
-      const state = getUserState(interaction.user.id);
-      const val = interaction.values[0];
-
-      if (val === 'everyone') state.mention = '@everyone';
-      if (val === 'here') state.mention = '@here';
-      if (val === 'none') state.mention = null;
-
-      if (val === 'role') {
-        if (!interaction.guild) {
-          return interaction.reply({ content: '❌ Este comando debe ejecutarse en un servidor.', flags: [MessageFlags.Ephemeral] });
+  client.on(Events.InteractionCreate, async interaction => {
+    try {
+      // 0. Message Context Menu: "📢 Publicar como Anuncio"
+      if (interaction.isMessageContextMenuCommand() && interaction.commandName === '📢 Publicar como Anuncio') {
+        if (!canUseAnnouncements(interaction)) {
+          return interaction.reply({ content: '❌ No tienes permisos para publicar anuncios.', flags: [MessageFlags.Ephemeral] });
         }
-        await interaction.deferUpdate();
-        const allRoles = await interaction.guild.roles.fetch();
-        const validRoles = Array.from(allRoles.values())
-          .filter(r => r.name !== '@everyone')
-          .sort((a, b) => b.position - a.position);
+        const msg = interaction.targetMessage;
+        const state = getUserState(interaction.user.id);
+        const rawText = (msg.content || '').trim();
+        const lines = rawText.split(/\r?\n/);
 
-        const roleOptions = validRoles.slice(0, 24).map(r => ({
-          label: r.name.length > 100 ? r.name.substring(0, 97) + '...' : r.name,
-          description: `Mencionar al grupo @${r.name.substring(0, 80)}`,
-          value: r.id
-        }));
+        if (lines.length >= 2 && lines[0].trim().length <= 120) {
+          state.title = lines[0].replace(/^#+\s*/, '').trim() || '📢 Anuncio del Gremio';
+          state.description = lines.slice(1).join('\n').trim() || rawText;
+        } else {
+          state.title = '📢 Anuncio Oficial · Gremio Estelar';
+          state.description = rawText || (msg.embeds[0]?.description || 'Anuncio con imagen adjunta');
+        }
 
-        roleOptions.push({
-          label: '🔍 Buscar o escribir nombre de rol...',
-          description: 'Buscar un rol manualmente',
-          value: 'search_role'
+        const imgAttachment = msg.attachments?.find(
+          a => a.contentType?.startsWith('image/') || /\.(png|jpe?g|gif|webp)$/i.test(a.name || '')
+        );
+        if (imgAttachment?.url) {
+          state.image = imgAttachment.url;
+        } else if (msg.embeds[0]?.image?.url) {
+          state.image = msg.embeds[0].image.url;
+        }
+
+        if (interaction.guild && !interaction.guild.channels.cache.has(state.targetChannel)) {
+          state.targetChannel = resolveDefaultChannelId(interaction.guild, interaction.channelId);
+        }
+        saveDrafts();
+
+        return interaction.reply({
+          content: '✨ Mensaje cargado en el panel. Revisa el canal/mención y pulsa **📤 Publicar**.',
+          embeds: getDashboardEmbeds(state, state.lang),
+          components: buildDashboardComponents(state, state.lang, interaction.guild),
+          flags: [MessageFlags.Ephemeral]
         });
+      }
 
-        const roleSelect = new StringSelectMenuBuilder()
-          .setCustomId('db_role_select')
-          .setPlaceholder('Selecciona el rol del servidor...')
-          .addOptions(roleOptions);
+      // 0.5 Message Context Menu: "✏️ Editar Anuncio"
+      if (interaction.isMessageContextMenuCommand() && interaction.commandName === '✏️ Editar Anuncio') {
+        if (!canUseAnnouncements(interaction)) {
+          return interaction.reply({ content: '❌ No tienes permisos para editar anuncios.', flags: [MessageFlags.Ephemeral] });
+        }
+        const msg = interaction.targetMessage;
+        if (msg.author.id !== client.user.id) {
+          return interaction.reply({
+            content: '❌ Solo puedo editar mensajes enviados por este bot.',
+            flags: [MessageFlags.Ephemeral]
+          });
+        }
+        const existingEmbed = msg.embeds?.[0];
+        if (!existingEmbed) {
+          return interaction.reply({
+            content: '❌ Ese mensaje no contiene un anuncio con embed para editar.',
+            flags: [MessageFlags.Ephemeral]
+          });
+        }
+        return interaction.showModal(buildEditMessageModal(msg.channelId, msg.id, existingEmbed));
+      }
 
+      // Modal submit: Edit published announcement in-place
+      if (interaction.isModalSubmit() && interaction.customId.startsWith('db_modal_edit:')) {
+        await interaction.deferReply({ flags: [MessageFlags.Ephemeral] });
+        const [, channelId, messageId] = interaction.customId.split(':');
+        const ch = client.channels.cache.get(channelId) || await client.channels.fetch(channelId).catch(() => null);
+        if (!ch || !ch.isTextBased()) {
+          return interaction.editReply({ content: '❌ No encontré el canal de ese mensaje.' });
+        }
+        const targetMsg = await ch.messages.fetch(messageId).catch(() => null);
+        if (!targetMsg) {
+          return interaction.editReply({ content: '❌ No encontré el mensaje original.' });
+        }
+        const prev = targetMsg.embeds?.[0];
+        const edited = EmbedBuilder.from(prev);
+        edited.setTitle(interaction.fields.getTextInputValue('t').slice(0, 256));
+        edited.setDescription(interaction.fields.getTextInputValue('d').slice(0, 4096));
+
+        const newImg = (interaction.fields.getTextInputValue('img') || '').trim();
+        edited.setImage(isValidHttpUrl(newImg) ? newImg : null);
+
+        const newThumb = (interaction.fields.getTextInputValue('thumb') || '').trim();
+        edited.setThumbnail(isValidHttpUrl(newThumb) ? newThumb : null);
+
+        const newFt = (interaction.fields.getTextInputValue('ft') || '').trim();
+        if (newFt) {
+          edited.setFooter({
+            text: newFt.slice(0, 2048),
+            ...(getBotIcon() ? { iconURL: getBotIcon() } : {})
+          });
+        }
+
+        await targetMsg.edit({ embeds: [edited] });
+        return interaction.editReply({
+          content: `✅ Anuncio actualizado sin volver a hacer ping: [Ir al mensaje](${targetMsg.url})`
+        });
+      }
+
+      // 1. Slash command /hz
+      if (interaction.isChatInputCommand() && interaction.commandName === 'hz') {
+        if (!canUseAnnouncements(interaction)) {
+          return interaction.reply({
+            content: `❌ Necesitas permisos de Staff/Admin o usar este comando en <#${config.channels.command}>`,
+            flags: [MessageFlags.Ephemeral]
+          });
+        }
+        const state = getUserState(interaction.user.id);
+        if (interaction.guild && !interaction.guild.channels.cache.has(state.targetChannel)) {
+          state.targetChannel = resolveDefaultChannelId(interaction.guild, interaction.channelId);
+        }
+        return interaction.reply({
+          embeds: getDashboardEmbeds(state, state.lang),
+          components: buildDashboardComponents(state, state.lang, interaction.guild),
+          flags: [MessageFlags.Ephemeral]
+        });
+      }
+
+      // 1.2 Slash command /anuncio
+      if (interaction.isChatInputCommand() && interaction.commandName === 'anuncio') {
+        if (!canUseAnnouncements(interaction)) {
+          return interaction.reply({
+            content: '❌ No tienes permisos para publicar anuncios.',
+            flags: [MessageFlags.Ephemeral]
+          });
+        }
+        await interaction.deferReply({ flags: [MessageFlags.Ephemeral] });
+
+        const titulo = interaction.options.getString('titulo', true);
+        const mensaje = interaction.options.getString('mensaje', true).replace(/\\n/g, '\n');
+        const canalOpt = interaction.options.getChannel('canal');
+        const mencionOpt = interaction.options.getString('mencion');
+        const rolOpt = interaction.options.getRole('rol');
+        const tipoOpt = interaction.options.getString('tipo') || 'promotional';
+        const temaOpt = interaction.options.getString('tema');
+        const adjuntoOpt = interaction.options.getAttachment('adjunto');
+        const imagenOpt = interaction.options.getString('imagen');
+        const miniaturaOpt = interaction.options.getString('miniatura');
+        const footerOpt = interaction.options.getString('footer');
+        const btnTextOpt = interaction.options.getString('boton_texto');
+        const btnUrlOpt = interaction.options.getString('boton_url');
+        const programarOpt = interaction.options.getString('programar');
+
+        const targetChannelId = canalOpt
+          ? canalOpt.id
+          : resolveDefaultChannelId(interaction.guild, interaction.channelId);
+
+        let mention = null;
+        if (rolOpt) mention = `<@&${rolOpt.id}>`;
+        else if (mencionOpt === 'everyone') mention = '@everyone';
+        else if (mencionOpt === 'here') mention = '@here';
+
+        const themeColor = temaOpt && config.themes[temaOpt]
+          ? config.themes[temaOpt].hex
+          : config.colors.stellar;
+
+        const imageUrl = adjuntoOpt?.url || (imagenOpt ? imagenOpt.trim() : null);
+
+        const payloadState = {
+          lang: 'es',
+          type: tipoOpt,
+          title: titulo,
+          description: mensaje,
+          mention,
+          image: imageUrl,
+          thumbnail: miniaturaOpt ? miniaturaOpt.trim() : null,
+          footer: footerOpt ? footerOpt.trim() : null,
+          url: isValidHttpUrl(btnUrlOpt) ? btnUrlOpt.trim() : null,
+          buttonText: btnTextOpt ? btnTextOpt.trim() : (isValidHttpUrl(btnUrlOpt) ? '🔗 Abrir enlace' : null),
+          buttonUrl: isValidHttpUrl(btnUrlOpt) ? btnUrlOpt.trim() : null,
+          fields: [],
+          color: themeColor
+        };
+
+        if (programarOpt) {
+          const parsed = parseScheduleTime(programarOpt);
+          if (!parsed.ok) {
+            return interaction.editReply({ content: `❌ ${parsed.error}` });
+          }
+          const job = addScheduled({
+            guildId: interaction.guildId,
+            channelId: targetChannelId,
+            authorId: interaction.user.id,
+            runAtMs: parsed.runAtMs,
+            state: payloadState
+          });
+          const unix = Math.floor(parsed.runAtMs / 1000);
+          return interaction.editReply({
+            content: `⏰ Anuncio programado (ID: \`${job.id}\`) para <#${targetChannelId}> el <t:${unix}:F> (<t:${unix}:R>).`
+          });
+        }
+
+        const res = await publishAnnouncementToChannel(interaction.guild, targetChannelId, payloadState, 'es');
+        if (!res.ok) {
+          return interaction.editReply({ content: res.error });
+        }
+        return interaction.editReply({
+          content: `✅ ¡Anuncio publicado en <#${res.channel.id}>! ([Ver mensaje](${res.sentMessage.url}))`
+        });
+      }
+
+      // 1.3 Slash command /anuncios-programados
+      if (interaction.isChatInputCommand() && interaction.commandName === 'anuncios-programados') {
+        if (!canUseAnnouncements(interaction)) {
+          return interaction.reply({ content: '❌ Sin permisos.', flags: [MessageFlags.Ephemeral] });
+        }
+        const sub = interaction.options.getSubcommand();
+        if (sub === 'ver') {
+          const jobs = listScheduled(interaction.guildId);
+          if (jobs.length === 0) {
+            return interaction.reply({
+              content: '📭 No hay anuncios programados pendientes en este servidor.',
+              flags: [MessageFlags.Ephemeral]
+            });
+          }
+          const lines = jobs.slice(0, 15).map(j => {
+            const unix = Math.floor(j.runAtMs / 1000);
+            const title = (j.state?.title || 'Sin título').slice(0, 50);
+            return `• \`${j.id}\` — **${title}** → <#${j.channelId}> (<t:${unix}:F> · <t:${unix}:R>)`;
+          });
+          return interaction.reply({
+            content: `⏰ **Anuncios programados (${jobs.length}):**\n${lines.join('\n')}`,
+            flags: [MessageFlags.Ephemeral]
+          });
+        }
+        if (sub === 'cancelar') {
+          const id = interaction.options.getString('id', true).trim();
+          const removed = removeScheduled(id, interaction.guildId);
+          if (!removed) {
+            return interaction.reply({
+              content: `❌ No encontré ningún anuncio programado con ID \`${id}\`.`,
+              flags: [MessageFlags.Ephemeral]
+            });
+          }
+          return interaction.reply({
+            content: `🗑️ Anuncio programado \`${id}\` (**${removed.state?.title || 'Sin título'}**) cancelado.`,
+            flags: [MessageFlags.Ephemeral]
+          });
+        }
+      }
+
+      // 1.5 Type Change
+      if (interaction.isStringSelectMenu() && interaction.customId === 'db_type') {
+        const state = getUserState(interaction.user.id);
+        state.type = interaction.values[0];
+        saveDrafts();
+        return interaction.update({
+          embeds: getDashboardEmbeds(state, state.lang),
+          components: buildDashboardComponents(state, state.lang, interaction.guild)
+        });
+      }
+
+      // 3. Channel Change
+      if ((interaction.isChannelSelectMenu() || interaction.isStringSelectMenu()) && interaction.customId === 'db_channel') {
+        const state = getUserState(interaction.user.id);
+        state.targetChannel = interaction.values[0];
+        saveDrafts();
+        return interaction.update({
+          embeds: getDashboardEmbeds(state, state.lang),
+          components: buildDashboardComponents(state, state.lang, interaction.guild)
+        });
+      }
+
+      // 4. Mention Change
+      if (interaction.isStringSelectMenu() && interaction.customId === 'db_mention') {
+        const state = getUserState(interaction.user.id);
+        const val = interaction.values[0];
+
+        if (val === 'everyone') state.mention = '@everyone';
+        if (val === 'here') state.mention = '@here';
+        if (val === 'none') state.mention = null;
+
+        if (val === 'role') {
+          if (!interaction.guild) {
+            return interaction.reply({ content: '❌ Este comando debe ejecutarse en un servidor.', flags: [MessageFlags.Ephemeral] });
+          }
+          await interaction.deferUpdate();
+          const allRoles = await interaction.guild.roles.fetch();
+          const validRoles = Array.from(allRoles.values())
+            .filter(r => r.name !== '@everyone')
+            .sort((a, b) => b.position - a.position);
+
+          const roleOptions = validRoles.slice(0, 24).map(r => ({
+            label: r.name.length > 100 ? r.name.substring(0, 97) + '...' : r.name,
+            description: `Mencionar al grupo @${r.name.substring(0, 80)}`,
+            value: r.id
+          }));
+
+          roleOptions.push({
+            label: '🔍 Buscar o escribir nombre de rol...',
+            description: 'Buscar un rol manualmente',
+            value: 'search_role'
+          });
+
+          const roleSelect = new StringSelectMenuBuilder()
+            .setCustomId('db_role_select')
+            .setPlaceholder('Selecciona el rol del servidor...')
+            .addOptions(roleOptions);
+
+          return interaction.editReply({
+            embeds: getDashboardEmbeds(state, state.lang),
+            components: [new ActionRowBuilder().addComponents(roleSelect)]
+          });
+        }
+
+        saveDrafts();
+        return interaction.update({
+          embeds: getDashboardEmbeds(state, state.lang),
+          components: buildDashboardComponents(state, state.lang, interaction.guild)
+        });
+      }
+
+      // Role Selection
+      if (interaction.isStringSelectMenu() && interaction.customId === 'db_role_select') {
+        const state = getUserState(interaction.user.id);
+        const val = interaction.values[0];
+
+        if (val === 'search_role') {
+          const modal = new ModalBuilder().setCustomId('db_modal_search_role').setTitle('Buscar Rol del Servidor');
+          const input = new TextInputBuilder().setCustomId('q').setLabel('Nombre del Rol').setPlaceholder('Ej: Staff, Maid, Hoshizora...').setStyle(TextInputStyle.Short).setRequired(true);
+          modal.addComponents(new ActionRowBuilder().addComponents(input));
+          return interaction.showModal(modal);
+        }
+
+        state.mention = `<@&${val}>`;
+        saveDrafts();
+        return interaction.update({
+          embeds: getDashboardEmbeds(state, state.lang),
+          components: buildDashboardComponents(state, state.lang, interaction.guild)
+        });
+      }
+
+      // Role search modal submit
+      if (interaction.isModalSubmit() && interaction.customId === 'db_modal_search_role') {
+        await interaction.deferUpdate();
+        const state = getUserState(interaction.user.id);
+        const query = interaction.fields.getTextInputValue('q').trim().toLowerCase();
+
+        if (interaction.guild) {
+          const allRoles = await interaction.guild.roles.fetch();
+          const cleanQuery = query.replace(/[<@&>]/g, '');
+          const found = allRoles.find(r => r.id === cleanQuery || r.name.toLowerCase() === query || r.name.toLowerCase().includes(query));
+          state.mention = found ? `<@&${found.id}>` : `@${query}`;
+        }
+
+        saveDrafts();
         return interaction.editReply({
           embeds: getDashboardEmbeds(state, state.lang),
-          components: [new ActionRowBuilder().addComponents(roleSelect)]
+          components: buildDashboardComponents(state, state.lang, interaction.guild)
         });
       }
 
-      saveDrafts();
-      return interaction.update({
-        embeds: getDashboardEmbeds(state, state.lang),
-        components: buildDashboardComponents(state, state.lang, interaction.guild)
-      });
-    }
+      // 5. Theme / Color Change
+      if (interaction.isStringSelectMenu() && interaction.customId === 'db_theme') {
+        const state = getUserState(interaction.user.id);
+        const val = interaction.values[0];
 
-    // Role Selection
-    if (interaction.isStringSelectMenu() && interaction.customId === 'db_role_select') {
-      const state = getUserState(interaction.user.id);
-      const val = interaction.values[0];
-
-      if (val === 'search_role') {
-        const modal = new ModalBuilder().setCustomId('db_modal_search_role').setTitle('Buscar Rol del Servidor');
-        const input = new TextInputBuilder().setCustomId('q').setLabel('Nombre del Rol').setPlaceholder('Ej: Staff, Maid, Hoshizora...').setStyle(TextInputStyle.Short).setRequired(true);
-        modal.addComponents(new ActionRowBuilder().addComponents(input));
-        return interaction.showModal(modal);
-      }
-
-      state.mention = `<@&${val}>`;
-      saveDrafts();
-      return interaction.update({
-        embeds: getDashboardEmbeds(state, state.lang),
-        components: buildDashboardComponents(state, state.lang, interaction.guild)
-      });
-    }
-
-    // Role search modal submit
-    if (interaction.isModalSubmit() && interaction.customId === 'db_modal_search_role') {
-      await interaction.deferUpdate();
-      const state = getUserState(interaction.user.id);
-      const query = interaction.fields.getTextInputValue('q').trim().toLowerCase();
-
-      if (interaction.guild) {
-        const allRoles = await interaction.guild.roles.fetch();
-        const cleanQuery = query.replace(/[<@&>]/g, '');
-        const found = allRoles.find(r => r.id === cleanQuery || r.name.toLowerCase() === query || r.name.toLowerCase().includes(query));
-        if (found) {
-          state.mention = `<@&${found.id}>`;
-        } else {
-          state.mention = `@${query}`;
+        if (val === 'custom_hex') {
+          const modal = new ModalBuilder().setCustomId('db_modal_hex').setTitle('Color HEX Personalizado');
+          const input = new TextInputBuilder().setCustomId('hex').setLabel('Código de Color HEX').setPlaceholder('#8B5CF6 o #FF6B9D').setStyle(TextInputStyle.Short).setRequired(true).setMaxLength(7);
+          modal.addComponents(new ActionRowBuilder().addComponents(input));
+          return interaction.showModal(modal);
         }
+
+        const theme = config.themes[val];
+        if (theme) {
+          state.color = theme.hex;
+          state.themeName = theme.name;
+        }
+
+        saveDrafts();
+        return interaction.update({
+          embeds: getDashboardEmbeds(state, state.lang),
+          components: buildDashboardComponents(state, state.lang, interaction.guild)
+        });
       }
 
-      saveDrafts();
-      return interaction.editReply({
-        embeds: getDashboardEmbeds(state, state.lang),
-        components: buildDashboardComponents(state, state.lang, interaction.guild)
-      });
-    }
+      // HEX Modal submit
+      if (interaction.isModalSubmit() && interaction.customId === 'db_modal_hex') {
+        const state = getUserState(interaction.user.id);
+        let hex = interaction.fields.getTextInputValue('hex').trim();
+        if (!hex.startsWith('#')) hex = '#' + hex;
 
-    // 5. Theme / Color Change
-    if (interaction.isStringSelectMenu() && interaction.customId === 'db_theme') {
-      const state = getUserState(interaction.user.id);
-      const val = interaction.values[0];
+        if (/^#[0-9A-F]{6}$/i.test(hex)) {
+          state.color = hex;
+          state.themeName = `🎨 Custom ${hex.toUpperCase()}`;
+        }
 
-      if (val === 'custom_hex') {
-        const modal = new ModalBuilder().setCustomId('db_modal_hex').setTitle('Color HEX Personalizado');
-        const input = new TextInputBuilder().setCustomId('hex').setLabel('Código de Color HEX').setPlaceholder('#FF007F o #00D4FF').setStyle(TextInputStyle.Short).setRequired(true).setMaxLength(7);
-        modal.addComponents(new ActionRowBuilder().addComponents(input));
-        return interaction.showModal(modal);
+        saveDrafts();
+        return interaction.update({
+          embeds: getDashboardEmbeds(state, state.lang),
+          components: buildDashboardComponents(state, state.lang, interaction.guild)
+        });
       }
 
-      const theme = config.themes[val];
-      if (theme) {
-        state.color = theme.hex;
-        state.themeName = theme.name;
+      // 6. Template Change
+      if (interaction.isStringSelectMenu() && interaction.customId === 'db_template') {
+        const state = getUserState(interaction.user.id);
+        const val = interaction.values[0];
+        const tmpl = config.templates[val];
+
+        if (tmpl) {
+          state.title = tmpl.title;
+          state.description = tmpl.description;
+          state.type = tmpl.type;
+          state.fields = [...tmpl.fields];
+          state.templateName = val.toUpperCase();
+          if (tmpl.color) state.color = tmpl.color;
+          if (tmpl.themeName) state.themeName = tmpl.themeName;
+        }
+
+        saveDrafts();
+        return interaction.update({
+          content: null,
+          embeds: getDashboardEmbeds(state, state.lang),
+          components: buildDashboardComponents(state, state.lang, interaction.guild)
+        });
       }
 
-      saveDrafts();
-      return interaction.update({
-        embeds: getDashboardEmbeds(state, state.lang),
-        components: buildDashboardComponents(state, state.lang, interaction.guild)
-      });
-    }
-
-    // HEX Modal submit
-    if (interaction.isModalSubmit() && interaction.customId === 'db_modal_hex') {
-      const state = getUserState(interaction.user.id);
-      let hex = interaction.fields.getTextInputValue('hex').trim();
-      if (!hex.startsWith('#')) hex = '#' + hex;
-
-      if (/^#[0-9A-F]{6}$/i.test(hex)) {
-        state.color = hex;
-        state.themeName = `🎨 Custom ${hex.toUpperCase()}`;
-      }
-
-      saveDrafts();
-      return interaction.update({
-        embeds: getDashboardEmbeds(state, state.lang),
-        components: buildDashboardComponents(state, state.lang, interaction.guild)
-      });
-    }
-
-    // 6. Template Change
-    if (interaction.isStringSelectMenu() && interaction.customId === 'db_template') {
-      const state = getUserState(interaction.user.id);
-      const val = interaction.values[0];
-      const tmpl = config.templates[val];
-
-      if (tmpl) {
-        state.title = tmpl.title;
-        state.description = tmpl.description;
-        state.type = tmpl.type;
-        state.fields = [...tmpl.fields];
-        state.templateName = val.toUpperCase();
-      }
-
-      saveDrafts();
-      return interaction.update({
-        embeds: getDashboardEmbeds(state, state.lang),
-        components: buildDashboardComponents(state, state.lang, interaction.guild)
-      });
-    }
-
-    // 7. Redact Content Button -> Must show modal directly (NO defer)
-    if (interaction.isButton() && interaction.customId === 'db_btn_redact') {
-      const state = getUserState(interaction.user.id);
-      return interaction.showModal(buildContentModal(state, state.lang));
-    }
-
-    // 7.5 Format Pro Button
-    if (interaction.isButton() && interaction.customId === 'db_btn_format') {
-      const state = getUserState(interaction.user.id);
-      const { EmbedBuilder } = require('discord.js');
-      
-      const formatEmbed = new EmbedBuilder()
-        .setColor(config.colors.primary)
-        .setTitle('🎨 Guía & Herramientas de Formato Profesional (Markdown)')
-        .setDescription('Usa estos estilos en **📝 Redactar** para crear anuncios espectaculares:')
-        .addFields(
-          { name: '✨ Negrita', value: '`**Texto en negrita**` -> **Texto en negrita**', inline: true },
-          { name: '✒️ Cursiva', value: '`*Texto en cursiva*` -> *Texto en cursiva*', inline: true },
-          { name: '📑 Subrayado', value: '`__Texto subrayado__` -> __Texto subrayado__', inline: true },
-          { name: '📌 Encabezados', value: '`# Título Grande` | `## Título Mediano`', inline: true },
-          { name: '💬 Cita Destacada', value: '`> Texto en cita elegante`', inline: true },
-          { name: '📦 Bloque Oscuro', value: '`` `Texto en caja` `` o ````texto````', inline: true },
-          { name: '• Listas', value: '`• Punto 1` | `• Punto 2`', inline: true }
-        )
-        .setFooter({ text: '💡 Presiona "Auto-Formatear Negritas" abajo para detectar y resaltar palabras clave automáticamente' });
-
-      const formatRow = new ActionRowBuilder().addComponents(
-        new ButtonBuilder().setCustomId('db_btn_auto_format').setLabel('✨ Auto-Formatear Negritas').setStyle(ButtonStyle.Success),
-        new ButtonBuilder().setCustomId('db_btn_return').setLabel('🔙 Volver al Panel').setStyle(ButtonStyle.Secondary)
-      );
-
-      return interaction.update({
-        content: null,
-        embeds: [formatEmbed],
-        components: [formatRow]
-      });
-    }
-
-    // Auto Format Button
-    if (interaction.isButton() && interaction.customId === 'db_btn_auto_format') {
-      const state = getUserState(interaction.user.id);
-      if (state.description) {
-        state.description = autoFormatMarkdown(state.description);
-      }
-      if (state.title) {
-        state.title = autoFormatMarkdown(state.title);
-      }
-      saveDrafts();
-
-      return interaction.update({
-        content: null,
-        embeds: getDashboardEmbeds(state, state.lang),
-        components: buildDashboardComponents(state, state.lang, interaction.guild)
-      });
-    }
-
-    // Content Modal Submit
-    if (interaction.isModalSubmit() && interaction.customId === 'db_modal_content') {
-      const state = getUserState(interaction.user.id);
-      state.title = interaction.fields.getTextInputValue('t');
-      state.description = interaction.fields.getTextInputValue('d');
-      state.image = (interaction.fields.getTextInputValue('img') || '').trim() || null;
-      state.thumbnail = (interaction.fields.getTextInputValue('thumb') || '').trim() || null;
-      state.footer = (interaction.fields.getTextInputValue('ft') || '').trim() || null;
-      saveDrafts();
-
-      return interaction.update({
-        embeds: getDashboardEmbeds(state, state.lang),
-        components: buildDashboardComponents(state, state.lang, interaction.guild)
-      });
-    }
-
-    // 8. Extra Fields + URL Button -> Must show modal directly (NO defer, máx 5 rows)
-    if (interaction.isButton() && interaction.customId === 'db_btn_fields') {
-      const state = getUserState(interaction.user.id);
-      const modal = new ModalBuilder().setCustomId('db_modal_fields').setTitle('Campos Extra y Enlace');
-
-      const f1_name = state.fields[0] ? String(state.fields[0].name).slice(0, 256) : '';
-      const f1_val = state.fields[0] ? String(state.fields[0].value).slice(0, 1024) : '';
-      const f2_name = state.fields[1] ? String(state.fields[1].name).slice(0, 256) : '';
-      const f2_val = state.fields[1] ? String(state.fields[1].value).slice(0, 1024) : '';
-
-      const f1t = new TextInputBuilder().setCustomId('f1_t').setLabel('Campo 1 - Nombre (ej: 📅 Fecha & Hora)').setStyle(TextInputStyle.Short).setRequired(false).setMaxLength(256);
-      if (f1_name) f1t.setValue(f1_name);
-
-      const f1v = new TextInputBuilder().setCustomId('f1_v').setLabel('Campo 1 - Valor (ej: 12/09/2026 20:00)').setStyle(TextInputStyle.Short).setRequired(false).setMaxLength(1024);
-      if (f1_val) f1v.setValue(f1_val);
-
-      const f2t = new TextInputBuilder().setCustomId('f2_t').setLabel('Campo 2 - Nombre (ej: 📍 Lugar)').setStyle(TextInputStyle.Short).setRequired(false).setMaxLength(256);
-      if (f2_name) f2t.setValue(f2_name);
-
-      const f2v = new TextInputBuilder().setCustomId('f2_v').setLabel('Campo 2 - Valor (ej: Voz Principal)').setStyle(TextInputStyle.Short).setRequired(false).setMaxLength(1024);
-      if (f2_val) f2v.setValue(f2_val);
-
-      const urlInput = new TextInputBuilder().setCustomId('url').setLabel('URL Enlace en el Título (opcional)').setPlaceholder('https://ejemplo.com').setStyle(TextInputStyle.Short).setRequired(false);
-      if (state.url) urlInput.setValue(String(state.url).slice(0, 4000));
-
-      modal.addComponents(
-        new ActionRowBuilder().addComponents(f1t),
-        new ActionRowBuilder().addComponents(f1v),
-        new ActionRowBuilder().addComponents(f2t),
-        new ActionRowBuilder().addComponents(f2v),
-        new ActionRowBuilder().addComponents(urlInput)
-      );
-
-      return interaction.showModal(modal);
-    }
-
-    // Extra Fields Modal Submit
-    if (interaction.isModalSubmit() && interaction.customId === 'db_modal_fields') {
-      const state = getUserState(interaction.user.id);
-      const fields = [];
-
-      const f1_t = interaction.fields.getTextInputValue('f1_t').trim();
-      let f1_v = interaction.fields.getTextInputValue('f1_v').trim();
-      if (f1_t && f1_v) {
-        f1_v = parseToDiscordTimestamp(f1_v);
-        fields.push({ name: f1_t, value: f1_v, inline: true });
-      }
-
-      const f2_t = interaction.fields.getTextInputValue('f2_t').trim();
-      let f2_v = interaction.fields.getTextInputValue('f2_v').trim();
-      if (f2_t && f2_v) {
-        f2_v = parseToDiscordTimestamp(f2_v);
-        fields.push({ name: f2_t, value: f2_v, inline: true });
-      }
-
-      state.fields = fields;
-      state.url = (interaction.fields.getTextInputValue('url') || '').trim() || null;
-      saveDrafts();
-
-      return interaction.update({
-        embeds: getDashboardEmbeds(state, state.lang),
-        components: buildDashboardComponents(state, state.lang, interaction.guild)
-      });
-    }
-
-    // 9. Send Announcement Button
-    if (interaction.isButton() && interaction.customId === 'db_btn_send') {
-      const state = getUserState(interaction.user.id);
-      if (!state.title || !state.description) {
+      // 7. Redact Content Button
+      if (interaction.isButton() && interaction.customId === 'db_btn_redact') {
+        const state = getUserState(interaction.user.id);
         return interaction.showModal(buildContentModal(state));
       }
 
-      await interaction.deferUpdate();
-
-      const res = await publishAnnouncementToChannel(interaction.guild, state.targetChannel, state, state.lang);
-      if (!res.ok) {
-        return interaction.followUp({ content: res.error, flags: [MessageFlags.Ephemeral] });
+      // 7.5 Templates & Format Button
+      if (interaction.isButton() && interaction.customId === 'db_btn_format') {
+        const state = getUserState(interaction.user.id);
+        return interaction.update({ content: null, ...buildToolsView(state) });
       }
 
-      // Save values before reset for the success embed
-      const usedMention = state.mention;
-      const usedThemeName = state.themeName;
+      // Auto Format Button
+      if (interaction.isButton() && interaction.customId === 'db_btn_auto_format') {
+        const state = getUserState(interaction.user.id);
+        if (state.description) state.description = autoFormatMarkdown(state.description);
+        if (state.title) state.title = autoFormatMarkdown(state.title);
+        saveDrafts();
 
-      // Reset content draft so future /hz or return starts 100% fresh!
-      state.title = '';
-      state.description = '';
-      state.url = null;
-      state.image = null;
-      state.thumbnail = null;
-      state.footer = null;
-      state.fields = [];
-      state.templateName = 'Ninguna';
-      saveDrafts();
-
-      // Build Success Embed
-      const { EmbedBuilder } = require('discord.js');
-      const successEmbed = new EmbedBuilder()
-        .setColor(config.colors.success)
-        .setTitle('🎉 ¡Anuncio Publicado Exitosamente!')
-        .setDescription(`Tu anuncio ha sido enviado y publicado correctamente en <#${res.channel.id}>.\n🔗 [Ir al anuncio](${res.sentMessage.url})`)
-        .addFields(
-          { name: '📢 Canal Destino', value: `<#${res.channel.id}>`, inline: true },
-          { name: '🔔 Mención Utilizada', value: usedMention || 'Sin mención', inline: true },
-          { name: '🎨 Tema / Color', value: usedThemeName || '🔵 Azul', inline: true }
-        )
-        .setFooter({ text: '✨ Presiona el botón abajo si deseas volver al panel de control para editar o publicar otro' })
-        .setTimestamp();
-
-      const returnRow = new ActionRowBuilder().addComponents(
-        new ButtonBuilder().setCustomId('db_btn_return').setLabel('✨ Volver al Panel de Control / Editar').setStyle(ButtonStyle.Primary)
-      );
-
-      return interaction.editReply({
-        content: null,
-        embeds: [successEmbed],
-        components: [returnRow]
-      });
-    }
-
-    // 9.5 Return to Dashboard Button
-    if (interaction.isButton() && interaction.customId === 'db_btn_return') {
-      const state = getUserState(interaction.user.id);
-      return interaction.update({
-        content: null,
-        embeds: getDashboardEmbeds(state, state.lang),
-        components: buildDashboardComponents(state, state.lang, interaction.guild)
-      });
-    }
-
-    // 10. Cancel Button
-    if (interaction.isButton() && interaction.customId === 'db_btn_cancel') {
-      userState.delete(interaction.user.id);
-      saveDrafts();
-      return interaction.update({
-        content: '❌ **Sesión del Panel de Control cancelada.**',
-        embeds: [],
-        components: []
-      });
-    }
-  } catch (error) {
-    console.error('Error en interacción:', error);
-    try {
-      const errMsg = `❌ Error al procesar esta acción: ${error?.message || 'Error desconocido'}`.slice(0, 1900);
-      if (!interaction.replied && !interaction.deferred) {
-        await interaction.reply({ content: errMsg, flags: [MessageFlags.Ephemeral] });
-      } else {
-        await interaction.followUp({ content: errMsg, flags: [MessageFlags.Ephemeral] });
+        return interaction.update({
+          content: null,
+          embeds: getDashboardEmbeds(state, state.lang),
+          components: buildDashboardComponents(state, state.lang, interaction.guild)
+        });
       }
-    } catch (_) {}
-  }
-});
 
-// Worker del protocolo CHRISTEND-AGENT v1: recibe órdenes de Christend
-registerAgentWorker(client, buildEmbed);
+      // Clear Draft Button
+      if (interaction.isButton() && interaction.customId === 'db_btn_clear_draft') {
+        const state = getUserState(interaction.user.id);
+        resetDraftContent(state);
+        saveDrafts();
+        return interaction.update({
+          content: null,
+          embeds: getDashboardEmbeds(state, state.lang),
+          components: buildDashboardComponents(state, state.lang, interaction.guild)
+        });
+      }
 
-// Error Prevention Listeners
-process.on('unhandledRejection', error => {
-  console.error('Unhandled promise rejection:', error);
-});
+      // Schedule Button -> Modal
+      if (interaction.isButton() && interaction.customId === 'db_btn_schedule') {
+        const state = getUserState(interaction.user.id);
+        if (!state.title || !state.description) {
+          return interaction.showModal(buildContentModal(state));
+        }
+        const modal = new ModalBuilder().setCustomId('db_modal_schedule').setTitle('Programar Anuncio');
+        const whenInput = new TextInputBuilder()
+          .setCustomId('when')
+          .setLabel('¿Cuándo enviarlo? (Hora Perú/Colombia UTC-5)')
+          .setPlaceholder('Ej: 15m, 2h, 20:30 o 05/12/2026 20:00')
+          .setStyle(TextInputStyle.Short)
+          .setRequired(true);
+        modal.addComponents(new ActionRowBuilder().addComponents(whenInput));
+        return interaction.showModal(modal);
+      }
 
-process.on('uncaughtException', error => {
-  console.error('Uncaught exception:', error);
-});
+      // Schedule Modal Submit
+      if (interaction.isModalSubmit() && interaction.customId === 'db_modal_schedule') {
+        const state = getUserState(interaction.user.id);
+        const whenRaw = interaction.fields.getTextInputValue('when').trim();
+        const parsed = parseScheduleTime(whenRaw);
+        if (!parsed.ok) {
+          return interaction.reply({ content: `❌ ${parsed.error}`, flags: [MessageFlags.Ephemeral] });
+        }
 
-client.on(Events.Error, error => console.error('Error cliente:', error.message));
+        const snapshot = JSON.parse(JSON.stringify(state));
+        const job = addScheduled({
+          guildId: interaction.guildId,
+          channelId: state.targetChannel,
+          authorId: interaction.user.id,
+          runAtMs: parsed.runAtMs,
+          state: snapshot
+        });
 
-// Iniciar keep-alive HTTP server para mantener el bot activo en Render
-keepAlive();
+        resetDraftContent(state);
+        saveDrafts();
 
-client.login(config.token);
+        const unix = Math.floor(parsed.runAtMs / 1000);
+        const schEmbed = new EmbedBuilder()
+          .setColor(config.colors.stellar)
+          .setTitle('⏰ ¡Anuncio Programado!')
+          .setDescription(`Se enviará automáticamente en <#${job.channelId}> el <t:${unix}:F> (<t:${unix}:R>).`)
+          .addFields(
+            { name: '🆔 ID del Envío', value: `\`${job.id}\``, inline: true },
+            { name: '📌 Cancelar con', value: `/anuncios-programados cancelar id:${job.id}`, inline: true }
+          )
+          .setTimestamp();
+
+        const returnRow = new ActionRowBuilder().addComponents(
+          new ButtonBuilder().setCustomId('db_btn_return').setLabel('✨ Volver al Panel').setStyle(ButtonStyle.Primary)
+        );
+        return interaction.update({ content: null, embeds: [schEmbed], components: [returnRow] });
+      }
+
+      // Content Modal Submit
+      if (interaction.isModalSubmit() && interaction.customId === 'db_modal_content') {
+        const state = getUserState(interaction.user.id);
+        state.title = interaction.fields.getTextInputValue('t');
+        state.description = interaction.fields.getTextInputValue('d');
+        state.image = (interaction.fields.getTextInputValue('img') || '').trim() || null;
+        state.thumbnail = (interaction.fields.getTextInputValue('thumb') || '').trim() || null;
+        state.footer = (interaction.fields.getTextInputValue('ft') || '').trim() || null;
+        saveDrafts();
+
+        return interaction.update({
+          embeds: getDashboardEmbeds(state, state.lang),
+          components: buildDashboardComponents(state, state.lang, interaction.guild)
+        });
+      }
+
+      // 8. Extra Fields + Button Modal
+      if (interaction.isButton() && interaction.customId === 'db_btn_fields') {
+        const state = getUserState(interaction.user.id);
+        return interaction.showModal(buildFieldsModal(state));
+      }
+
+      // Extra Fields Modal Submit
+      if (interaction.isModalSubmit() && interaction.customId === 'db_modal_fields') {
+        const state = getUserState(interaction.user.id);
+        const fields = [];
+
+        const f1_t = interaction.fields.getTextInputValue('f1_t').trim();
+        let f1_v = interaction.fields.getTextInputValue('f1_v').trim();
+        if (f1_t && f1_v) {
+          f1_v = parseToDiscordTimestamp(f1_v);
+          fields.push({ name: f1_t, value: f1_v, inline: true });
+        }
+
+        const f2_t = interaction.fields.getTextInputValue('f2_t').trim();
+        let f2_v = interaction.fields.getTextInputValue('f2_v').trim();
+        if (f2_t && f2_v) {
+          f2_v = parseToDiscordTimestamp(f2_v);
+          fields.push({ name: f2_t, value: f2_v, inline: true });
+        }
+
+        const btnParsed = parseUrlOrButton(interaction.fields.getTextInputValue('btn'));
+        state.fields = fields;
+        state.url = btnParsed.url;
+        state.buttonText = btnParsed.buttonText;
+        state.buttonUrl = btnParsed.buttonUrl;
+        saveDrafts();
+
+        return interaction.update({
+          embeds: getDashboardEmbeds(state, state.lang),
+          components: buildDashboardComponents(state, state.lang, interaction.guild)
+        });
+      }
+
+      // 9. Send Announcement Button
+      if (interaction.isButton() && interaction.customId === 'db_btn_send') {
+        const state = getUserState(interaction.user.id);
+        if (!state.title || !state.description) {
+          return interaction.showModal(buildContentModal(state));
+        }
+
+        await interaction.deferUpdate();
+
+        const res = await publishAnnouncementToChannel(interaction.guild, state.targetChannel, state, state.lang);
+        if (!res.ok) {
+          return interaction.followUp({ content: res.error, flags: [MessageFlags.Ephemeral] });
+        }
+
+        const usedMention = state.mention;
+        const usedThemeName = state.themeName;
+        resetDraftContent(state);
+        saveDrafts();
+
+        const successEmbed = new EmbedBuilder()
+          .setColor(config.colors.success)
+          .setTitle('🎉 ¡Anuncio Publicado Exitosamente!')
+          .setDescription(`Tu anuncio ha sido publicado en <#${res.channel.id}>.\n🔗 [Ir al anuncio](${res.sentMessage.url})`)
+          .addFields(
+            { name: '📢 Canal Destino', value: `<#${res.channel.id}>`, inline: true },
+            { name: '🔔 Mención', value: usedMention || 'Sin mención', inline: true },
+            { name: '🎨 Tema / Color', value: usedThemeName || '✦ Violeta Estelar', inline: true }
+          )
+          .setFooter({ text: '✨ Puedes cerrar este aviso o volver al panel para publicar otro' })
+          .setTimestamp();
+
+        const returnRow = new ActionRowBuilder().addComponents(
+          new ButtonBuilder().setCustomId('db_btn_return').setLabel('✨ Volver al Panel / Crear Otro').setStyle(ButtonStyle.Primary)
+        );
+
+        return interaction.editReply({
+          content: null,
+          embeds: [successEmbed],
+          components: [returnRow]
+        });
+      }
+
+      // 9.5 Return to Dashboard Button
+      if (interaction.isButton() && interaction.customId === 'db_btn_return') {
+        const state = getUserState(interaction.user.id);
+        return interaction.update({
+          content: null,
+          embeds: getDashboardEmbeds(state, state.lang),
+          components: buildDashboardComponents(state, state.lang, interaction.guild)
+        });
+      }
+
+      // 10. Cancel Button
+      if (interaction.isButton() && interaction.customId === 'db_btn_cancel') {
+        userState.delete(interaction.user.id);
+        saveDrafts();
+        return interaction.update({
+          content: '❌ **Panel de Anuncios cerrado.** (Tu sesión anterior se limpió).',
+          embeds: [],
+          components: []
+        });
+      }
+    } catch (error) {
+      console.error('Error en interacción:', error);
+      try {
+        const errMsg = `❌ Error al procesar esta acción: ${error?.message || 'Error desconocido'}`.slice(0, 1900);
+        if (!interaction.replied && !interaction.deferred) {
+          await interaction.reply({ content: errMsg, flags: [MessageFlags.Ephemeral] });
+        } else {
+          await interaction.followUp({ content: errMsg, flags: [MessageFlags.Ephemeral] });
+        }
+      } catch (_) {}
+    }
+  });
+
+  // Worker del protocolo CHRISTEND-AGENT v1
+  registerAgentWorker(client, buildEmbed);
+}
+
+function startBot() {
+  registerHandlers();
+
+  process.on('unhandledRejection', error => {
+    console.error('Unhandled promise rejection:', error);
+  });
+
+  process.on('uncaughtException', error => {
+    console.error('Uncaught exception:', error);
+  });
+
+  client.on(Events.Error, error => console.error('Error cliente:', error.message));
+
+  keepAlive();
+  client.login(config.token);
+}
+
+if (require.main === module) {
+  startBot();
+}
+
+module.exports = {
+  buildContentModal,
+  buildFieldsModal,
+  buildEditMessageModal,
+  buildDashboardComponents,
+  buildEmbed,
+  getDefaultState,
+  getUserState,
+  resetDraftContent
+};

@@ -1,11 +1,12 @@
 {
   "name": "announcement-bot",
-  "version": "1.0.0",
-  "description": "Professional Discord Announcement Bot",
+  "version": "2.0.0",
+  "description": "Professional Discord Announcement Bot - Hoshizora Maid / Gremio Estelar",
   "main": "index.js",
   "scripts": {
     "start": "node index.js",
-    "deploy": "node deploy-commands.js"
+    "deploy": "node deploy-commands.js",
+    "test": "node --test"
   },
   "dependencies": {
     "discord.js": "^14.14.1",

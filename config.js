@@ -4,12 +4,12 @@ module.exports = {
   token: process.env.DISCORD_TOKEN,
   clientId: process.env.CLIENT_ID,
   bot: {
-    footerText: '✨ Hoshizora Announcement Bot',
+    footerText: '✦ Hoshizora Maid · Gremio Estelar',
     badge: '📢'
   },
   channels: {
     command: process.env.COMMAND_CHANNEL || '1466445473509412876',
-    announcement: process.env.ANNOUNCEMENT_CHANNEL || '1544419408829612042', // default fallback
+    announcement: process.env.ANNOUNCEMENT_CHANNEL || '1544419408829612042',
     announcements: {
       hoshizora: process.env.ANNOUNCEMENT_HOSHIZORA || '1544419408829612042',
       general: process.env.ANNOUNCEMENT_GENERAL || '1334516549566070894'
@@ -17,57 +17,88 @@ module.exports = {
   },
   colors: {
     primary: '#00D4FF',
-    secondary: '#FF00FF',
-    success: '#00FF00',
-    premium: '#FFD700'
+    secondary: '#FF6B9D',
+    success: '#10B981',
+    premium: '#D4A030',
+    stellar: '#8B5CF6'
   },
   themes: {
-    blue: { name: '🔵 Azul', hex: '#00D4FF' },
-    red: { name: '🔴 Rojo', hex: '#FF2A6D' },
-    green: { name: '🟢 Verde', hex: '#00F5D4' },
-    yellow: { name: '🟡 Amarillo', hex: '#FFD700' },
-    purple: { name: '🟣 Morado', hex: '#6C5CE7' },
-    pink: { name: '💗 Rosa', hex: '#FF6B9D' },
+    stellar: { name: '✦ Violeta Estelar', hex: '#8B5CF6' },
+    maid: { name: '🌸 Rosa Maid', hex: '#FF6B9D' },
+    gold: { name: '⭐ Oro Estelar', hex: '#D4A030' },
+    blue: { name: '🔵 Azul Cian', hex: '#00D4FF' },
+    red: { name: '🔴 Carmesí', hex: '#FF2A6D' },
+    green: { name: '🟢 Esmeralda', hex: '#10B981' },
+    purple: { name: '🟣 Púrpura', hex: '#6C5CE7' },
     orange: { name: '🟠 Naranja', hex: '#FF7A00' },
     white: { name: '⚪ Blanco', hex: '#FFFFFF' },
-    black: { name: '🖤 Negro', hex: '#1A1A2E' }
+    black: { name: '🖤 Obsidiana', hex: '#1A1A2E' }
   },
   templates: {
-    event: {
-      title: '🎪 Evento de Gremio Hoshizora',
-      description: '¡Atención a todos los miembros! Se aproxima nuestro gran evento de gremio. Prepara a tu equipo y participa para ganar recompensas exclusivas.',
-      type: 'event',
+    maid_open: {
+      title: '☕ ¡Abrimos Puertas en Hoshizora Maid Café!',
+      description: '¡Bienvenidos amos y aventureros! ✨\nNuestro Maid Café ya está abierto para atenderlos con bebidas cósmicas, juegos y buena compañía.\n\n• **Atención**: En sala principal\n• **Menú especial**: Disponible en barra',
+      type: 'special',
+      color: '#FF6B9D',
+      themeName: '🌸 Rosa Maid',
       fields: [
-        { name: '📅 Fecha & Hora', value: 'Próximo Sábado a las 8:00 PM', inline: true },
-        { name: '📍 Canal de Voz', value: 'Voz Principal #1', inline: true },
-        { name: '🎁 Premios', value: '100k Monedas + Rango VIP', inline: true }
+        { name: '🕰️ Horario', value: '¡Abierto ahora!', inline: true },
+        { name: '📍 Sala', value: 'Hoshizora Maid', inline: true }
+      ]
+    },
+    stream: {
+      title: '🎬 ¡Directo Especial en Camino!',
+      description: '¡Prepárense estrellas! Hoy tenemos transmisión especial del Gremio.\nPásate a saludar, apoyar el chat y pasar un buen rato juntos.',
+      type: 'promotional',
+      color: '#8B5CF6',
+      themeName: '✦ Violeta Estelar',
+      fields: [
+        { name: '🎮 Categoría', value: 'Charlando / Gaming', inline: true },
+        { name: '🌐 Web', value: 'gremioestelar.com', inline: true }
+      ]
+    },
+    event: {
+      title: '🎪 Evento del Gremio Estelar',
+      description: '¡Atención a todos los miembros! Se aproxima nuestro gran evento de comunidad.\nPrepara a tu equipo y participa por recompensas exclusivas.',
+      type: 'event',
+      color: '#D4A030',
+      themeName: '⭐ Oro Estelar',
+      fields: [
+        { name: '📅 Fecha & Hora', value: 'Próximo Sábado 20:00', inline: true },
+        { name: '📍 Canal de Voz', value: 'Voz Principal #1', inline: true }
       ]
     },
     staff: {
-      title: '📢 Comunicado Oficial del Staff',
-      description: 'Se recuerdan las normas de convivencia del servidor. Por favor revisa las reglas actualizadas en el canal correspondiente.',
+      title: '📋 Comunicado Oficial del Staff',
+      description: 'Compartimos información importante para mantener la mejor experiencia dentro del servidor.\nPor favor lean con atención.',
       type: 'news',
+      color: '#00D4FF',
+      themeName: '🔵 Azul Cian',
       fields: [
-        { name: '📋 Responsable', value: 'Equipo de Administración', inline: true },
+        { name: '🛡️ Responsable', value: 'Administración', inline: true },
         { name: '📌 Prioridad', value: 'Alta', inline: true }
-      ]
-    },
-    maintenance: {
-      title: '🛠️ Mantenimiento Programado',
-      description: 'El servidor entrará en mantenimiento breve para aplicar mejoras de rendimiento y actualización de servicios.',
-      type: 'special',
-      fields: [
-        { name: '⏱️ Duración Estimada', value: '30 - 45 Minutos', inline: true },
-        { name: '⚙️ Estado', value: 'En Preparación', inline: true }
       ]
     },
     giveaway: {
       title: '🎁 Gran Sorteo Comunitario',
       description: '¡Estamos sorteando premios especiales para nuestra comunidad! Sigue las instrucciones a continuación para participar.',
       type: 'promotional',
+      color: '#FF6B9D',
+      themeName: '🌸 Rosa Maid',
       fields: [
-        { name: '🎉 Premio Principal', value: 'Rango Especial / Sorteo VIP', inline: true },
-        { name: '⏳ Cierre de Sorteo', value: 'En 48 Horas', inline: true }
+        { name: '🎉 Premio Principal', value: 'Rango / Recompensa VIP', inline: true },
+        { name: '⏳ Cierre', value: 'En 48 Horas', inline: true }
+      ]
+    },
+    maintenance: {
+      title: '🛠️ Mantenimiento Programado',
+      description: 'Realizaremos ajustes breves en nuestros servicios para mejorar el rendimiento y la estabilidad.',
+      type: 'special',
+      color: '#D4A030',
+      themeName: '⭐ Oro Estelar',
+      fields: [
+        { name: '⏱️ Duración', value: '30 - 45 Minutos', inline: true },
+        { name: '⚙️ Estado', value: 'En Preparación', inline: true }
       ]
     }
   }

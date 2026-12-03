@@ -1,15 +1,24 @@
-const { REST, Routes, ApplicationCommandOptionType, ChannelType, PermissionFlagsBits } = require('discord.js');
+const {
+  REST,
+  Routes,
+  ApplicationCommandType,
+  ApplicationCommandOptionType,
+  ChannelType,
+  PermissionFlagsBits
+} = require('discord.js');
 const config = require('./config');
 
 const commands = [
   {
     name: 'hz',
-    description: 'Panel de control interactivo de anuncios',
+    type: ApplicationCommandType.ChatInput,
+    description: 'Abre el panel interactivo de anuncios de Hoshizora Maid',
     default_member_permissions: String(PermissionFlagsBits.ManageMessages)
   },
   {
     name: 'anuncio',
-    description: 'Publica un anuncio directo con embed de forma rápida',
+    type: ApplicationCommandType.ChatInput,
+    description: 'Publica o programa un anuncio con embed, imagen adjunta y botón opcional',
     default_member_permissions: String(PermissionFlagsBits.ManageMessages),
     options: [
       {
@@ -33,7 +42,7 @@ const commands = [
       },
       {
         name: 'mencion',
-        description: 'Mención del anuncio',
+        description: 'Mención general (@everyone, @here o ninguna)',
         type: ApplicationCommandOptionType.String,
         required: false,
         choices: [
@@ -41,6 +50,12 @@ const commands = [
           { name: '🔔 @here', value: 'here' },
           { name: '❌ Sin mención', value: 'none' }
         ]
+      },
+      {
+        name: 'rol',
+        description: 'Rol específico a mencionar (anula la opción general)',
+        type: ApplicationCommandOptionType.Role,
+        required: false
       },
       {
         name: 'tipo',
@@ -55,8 +70,30 @@ const commands = [
         ]
       },
       {
+        name: 'tema',
+        description: 'Color del borde del anuncio',
+        type: ApplicationCommandOptionType.String,
+        required: false,
+        choices: [
+          { name: '✦ Violeta Estelar', value: 'stellar' },
+          { name: '🌸 Rosa Maid', value: 'maid' },
+          { name: '⭐ Oro Estelar', value: 'gold' },
+          { name: '🔵 Azul Cian', value: 'blue' },
+          { name: '🔴 Carmesí', value: 'red' },
+          { name: '🟢 Esmeralda', value: 'green' },
+          { name: '🟠 Naranja', value: 'orange' },
+          { name: '⚪ Blanco', value: 'white' }
+        ]
+      },
+      {
+        name: 'adjunto',
+        description: 'Sube una imagen directamente desde tu PC o celular',
+        type: ApplicationCommandOptionType.Attachment,
+        required: false
+      },
+      {
         name: 'imagen',
-        description: 'URL de imagen grande (opcional)',
+        description: 'URL de imagen grande (si no usas adjunto)',
         type: ApplicationCommandOptionType.String,
         required: false
       },
@@ -68,11 +105,65 @@ const commands = [
       },
       {
         name: 'footer',
-        description: 'Texto personalizado al pie del anuncio (opcional)',
+        description: 'Texto personalizado al pie del anuncio',
+        type: ApplicationCommandOptionType.String,
+        required: false
+      },
+      {
+        name: 'boton_texto',
+        description: 'Texto del botón de enlace debajo del anuncio (requiere boton_url)',
+        type: ApplicationCommandOptionType.String,
+        required: false
+      },
+      {
+        name: 'boton_url',
+        description: 'URL del botón (https://...)',
+        type: ApplicationCommandOptionType.String,
+        required: false
+      },
+      {
+        name: 'programar',
+        description: 'Programa el envío (ej: 15m, 2h, 20:30 o DD/MM/YYYY HH:MM)',
         type: ApplicationCommandOptionType.String,
         required: false
       }
     ]
+  },
+  {
+    name: 'anuncios-programados',
+    type: ApplicationCommandType.ChatInput,
+    description: 'Lista o cancela anuncios programados pendientes',
+    default_member_permissions: String(PermissionFlagsBits.ManageMessages),
+    options: [
+      {
+        name: 'ver',
+        description: 'Muestra todos los anuncios programados pendientes',
+        type: ApplicationCommandOptionType.Subcommand
+      },
+      {
+        name: 'cancelar',
+        description: 'Cancela un anuncio programado por su ID',
+        type: ApplicationCommandOptionType.Subcommand,
+        options: [
+          {
+            name: 'id',
+            description: 'ID del anuncio programado (ej: sch_...)',
+            type: ApplicationCommandOptionType.String,
+            required: true
+          }
+        ]
+      }
+    ]
+  },
+  {
+    name: '📢 Publicar como Anuncio',
+    type: ApplicationCommandType.Message,
+    default_member_permissions: String(PermissionFlagsBits.ManageMessages)
+  },
+  {
+    name: '✏️ Editar Anuncio',
+    type: ApplicationCommandType.Message,
+    default_member_permissions: String(PermissionFlagsBits.ManageMessages)
   }
 ];
 
@@ -91,6 +182,7 @@ if (require.main === module) {
       console.log('✅ Comandos registrados exitosamente en Discord.');
     } catch (error) {
       console.error('❌ Error al registrar comandos:', error.message);
+      process.exitCode = 1;
     }
   })();
 }
