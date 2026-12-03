@@ -1,5 +1,22 @@
-const { Client, GatewayIntentBits, Events, ModalBuilder, TextInputBuilder, TextInputStyle, ActionRowBuilder, ButtonBuilder, ButtonStyle, StringSelectMenuBuilder, MessageFlags } = require('discord.js');
+const {
+  Client,
+  GatewayIntentBits,
+  Events,
+  ActivityType,
+  ChannelType,
+  PermissionFlagsBits,
+  ModalBuilder,
+  TextInputBuilder,
+  TextInputStyle,
+  ActionRowBuilder,
+  ButtonBuilder,
+  ButtonStyle,
+  StringSelectMenuBuilder,
+  ChannelSelectMenuBuilder,
+  MessageFlags
+} = require('discord.js');
 const config = require('./config');
+const { commands } = require('./deploy-commands');
 const embedBuilder = require('./utils/embedBuilder');
 const { texts } = require('./utils/embedBuilder');
 const keepAlive = require('./keepAlive');
@@ -45,15 +62,15 @@ function saveDrafts() {
 
 client.once(Events.ClientReady, async c => {
   console.log(`✅ Bot listo! Conectado como ${c.user.tag}`);
-  client.user.setActivity('📢 Panel de Anuncios V2', { type: 'Watching' });
+  c.user.setActivity('📢 /hz · Anuncios del Gremio', { type: ActivityType.Watching });
   loadDrafts();
   try {
     const { REST, Routes } = require('discord.js');
     const rest = new REST({ version: '10' }).setToken(config.token);
     await rest.put(Routes.applicationCommands(config.clientId), {
-      body: [{ name: 'hz', description: 'Panel de control de anuncios V2', options: [] }]
+      body: commands
     });
-    console.log('✅ Comandos registrados!');
+    console.log('✅ Comandos registrados (/hz, /anuncio)!');
   } catch (error) {
     console.error('Error comandos:', error.message);
   }
@@ -164,9 +181,106 @@ function buildEmbed(data, lang) {
   return embedBuilder.createAnnouncement(o);
 }
 
-function buildDashboardComponents(state, lang = 'es') {
-  const t = texts[lang] || texts.es;
+function canUseAnnouncements(interaction) {
+  if (interaction.channelId === config.channels.command) return true;
+  if (!interaction.memberPermissions) return false;
+  return (
+    interaction.memberPermissions.has(PermissionFlagsBits.Administrator) ||
+    interaction.memberPermissions.has(PermissionFlagsBits.ManageGuild) ||
+    interaction.memberPermissions.has(PermissionFlagsBits.ManageMessages)
+  );
+}
 
+function resolveDefaultChannelId(guild, fallbackChannelId) {
+  if (!guild) return config.channels.announcements.hoshizora || fallbackChannelId;
+  const candidates = [
+    config.channels.announcements.hoshizora,
+    config.channels.announcements.general,
+    fallbackChannelId
+  ].filter(Boolean);
+  for (const id of candidates) {
+    const ch = guild.channels.cache.get(id);
+    if (ch && ch.isTextBased()) return ch.id;
+  }
+  return fallbackChannelId;
+}
+
+async function publishAnnouncementToChannel(guild, channelId, state, lang = 'es') {
+  let channel = client.channels.cache.get(channelId);
+  if (!channel) {
+    try {
+      channel = await client.channels.fetch(channelId);
+    } catch (_) {}
+  }
+
+  if (!channel || !channel.isTextBased() || typeof channel.send !== 'function') {
+    return {
+      ok: false,
+      error: `❌ No se encontró el canal de anuncios destino (${channelId || 'sin canal'}) o no es un canal de texto.`
+    };
+  }
+
+  if (guild && typeof channel.permissionsFor === 'function') {
+    const me = guild.members.me || await guild.members.fetchMe().catch(() => null);
+    if (me) {
+      const perms = channel.permissionsFor(me);
+      const missing = [];
+      if (!perms?.has(PermissionFlagsBits.ViewChannel)) missing.push('Ver canal');
+      if (!perms?.has(PermissionFlagsBits.SendMessages)) missing.push('Enviar mensajes');
+      if (!perms?.has(PermissionFlagsBits.EmbedLinks)) missing.push('Insertar enlaces (Embeds)');
+      if (missing.length > 0) {
+        return {
+          ok: false,
+          error: `❌ No tengo permisos en <#${channel.id}>. Me falta: **${missing.join(', ')}**.`
+        };
+      }
+    }
+  }
+
+  // Check if mentioning a specific role that is not mentionable and temporarily toggle it
+  let targetRole = null;
+  let toggledMentionable = false;
+  if (state.mention && state.mention.startsWith('<@&') && guild) {
+    const roleId = state.mention.replace(/[<@&>]/g, '');
+    try {
+      targetRole = guild.roles.cache.get(roleId) || await guild.roles.fetch(roleId);
+    } catch (_) {}
+    if (targetRole && !targetRole.mentionable) {
+      try {
+        await targetRole.setMentionable(true);
+        toggledMentionable = true;
+      } catch (e) {
+        console.error('No se pudo activar mentionable temporalmente:', e.message);
+      }
+    }
+  }
+
+  const sendOptions = {
+    embeds: [buildEmbed(state, lang)],
+    allowedMentions: { parse: ['everyone', 'roles', 'users'] }
+  };
+  if (state.mention) {
+    sendOptions.content = state.mention;
+  }
+
+  try {
+    const sentMessage = await channel.send(sendOptions);
+    return { ok: true, channel, sentMessage };
+  } catch (err) {
+    return {
+      ok: false,
+      error: `❌ Discord rechazó el envío en <#${channel.id}>: ${err.message}`
+    };
+  } finally {
+    if (targetRole && toggledMentionable) {
+      try {
+        await targetRole.setMentionable(false);
+      } catch (_) {}
+    }
+  }
+}
+
+function buildDashboardComponents(state, lang = 'es', guild = null) {
   // 1. Type Select
   const typeSelect = new StringSelectMenuBuilder()
     .setCustomId('db_type')
@@ -178,14 +292,19 @@ function buildDashboardComponents(state, lang = 'es') {
       { label: '⭐ Especial', description: 'Anuncios especiales de alta importancia', value: 'special', default: state.type === 'special' }
     ]);
 
-  // 2. Channel Select
-  const channelSelect = new StringSelectMenuBuilder()
+  // 2. Native Channel Select (permite elegir CUALQUIER canal de texto o anuncios del servidor)
+  const channelSelect = new ChannelSelectMenuBuilder()
     .setCustomId('db_channel')
     .setPlaceholder('📢 Seleccionar Canal Destino...')
-    .addOptions([
-      { label: '🌌 Anuncios Hoshizora', description: 'Canal principal de Hoshizora', value: config.channels.announcements.hoshizora, default: state.targetChannel === config.channels.announcements.hoshizora },
-      { label: '📢 Anuncios Generales', description: 'Canal de noticias generales', value: config.channels.announcements.general, default: state.targetChannel === config.channels.announcements.general }
-    ]);
+    .setChannelTypes(ChannelType.GuildText, ChannelType.GuildAnnouncement)
+    .setMinValues(1)
+    .setMaxValues(1);
+  if (guild && state.targetChannel && guild.channels.cache.has(state.targetChannel)) {
+    const ch = guild.channels.cache.get(state.targetChannel);
+    if (ch && (ch.type === ChannelType.GuildText || ch.type === ChannelType.GuildAnnouncement)) {
+      channelSelect.setDefaultChannels(state.targetChannel);
+    }
+  }
 
   // 3. Mention Select
   const mentionSelect = new StringSelectMenuBuilder()
@@ -219,7 +338,7 @@ function buildDashboardComponents(state, lang = 'es') {
   const buttonsRow = new ActionRowBuilder().addComponents(
     new ButtonBuilder().setCustomId('db_btn_redact').setLabel('📝 Redactar').setStyle(ButtonStyle.Primary),
     new ButtonBuilder().setCustomId('db_btn_format').setLabel('🎨 Formato Pro').setStyle(ButtonStyle.Secondary),
-    new ButtonBuilder().setCustomId('db_btn_fields').setLabel('📌 Campos Extra').setStyle(ButtonStyle.Secondary),
+    new ButtonBuilder().setCustomId('db_btn_fields').setLabel('📌 Campos / URL').setStyle(ButtonStyle.Secondary),
     new ButtonBuilder().setCustomId('db_btn_send').setLabel('📤 Publicar').setStyle(ButtonStyle.Success),
     new ButtonBuilder().setCustomId('db_btn_cancel').setLabel('❌ Cancelar').setStyle(ButtonStyle.Danger)
   );
@@ -241,10 +360,10 @@ function getDashboardEmbeds(state, lang = 'es') {
   return embeds;
 }
 
-function buildContentModal(state, lang = 'es') {
-  const t = texts[lang] || texts.es;
+// Discord limita los Modals a un MÁXIMO de 5 ActionRows.
+function buildContentModal(state) {
   const modal = new ModalBuilder().setCustomId('db_modal_content').setTitle('Redactar Anuncio');
-  
+
   const titleInput = new TextInputBuilder()
     .setCustomId('t')
     .setLabel('Título del Anuncio')
@@ -252,51 +371,121 @@ function buildContentModal(state, lang = 'es') {
     .setStyle(TextInputStyle.Short)
     .setRequired(true)
     .setMaxLength(256);
-  if (state.title) titleInput.setValue(state.title);
+  if (state.title) titleInput.setValue(String(state.title).slice(0, 256));
 
   const descInput = new TextInputBuilder()
     .setCustomId('d')
-    .setLabel('Descripción / Mensaje (Soporta **Negritas** y [Enlaces](url))')
+    .setLabel('Descripción / Mensaje (Soporta Markdown)')
     .setPlaceholder('Ej: **¡ATENCIÓN!**\n> Comunicado oficial.\n\n• **Lugar**: Voz #1')
     .setStyle(TextInputStyle.Paragraph)
     .setRequired(true)
     .setMaxLength(4000);
-  if (state.description) descInput.setValue(state.description);
+  if (state.description) descInput.setValue(String(state.description).slice(0, 4000));
+
+  const imgInput = new TextInputBuilder()
+    .setCustomId('img')
+    .setLabel('URL Imagen Grande (opcional)')
+    .setPlaceholder('https://ejemplo.com/imagen.png')
+    .setStyle(TextInputStyle.Short)
+    .setRequired(false);
+  if (state.image) imgInput.setValue(String(state.image).slice(0, 4000));
+
+  const thumbInput = new TextInputBuilder()
+    .setCustomId('thumb')
+    .setLabel('URL Miniatura / Logo (opcional)')
+    .setPlaceholder('https://ejemplo.com/logo.png')
+    .setStyle(TextInputStyle.Short)
+    .setRequired(false);
+  if (state.thumbnail) thumbInput.setValue(String(state.thumbnail).slice(0, 4000));
+
+  const footerInput = new TextInputBuilder()
+    .setCustomId('ft')
+    .setLabel('Texto Footer Personalizado (opcional)')
+    .setPlaceholder('Texto al pie del anuncio...')
+    .setStyle(TextInputStyle.Short)
+    .setRequired(false)
+    .setMaxLength(2048);
+  if (state.footer) footerInput.setValue(String(state.footer).slice(0, 2048));
 
   modal.addComponents(
     new ActionRowBuilder().addComponents(titleInput),
     new ActionRowBuilder().addComponents(descInput),
-    new ActionRowBuilder().addComponents(
-      new TextInputBuilder().setCustomId('url').setLabel('URL Enlace (opcional, título clicable)').setPlaceholder('https://ejemplo.com').setStyle(TextInputStyle.Short).setValue(state.url || '').setRequired(false)
-    ),
-    new ActionRowBuilder().addComponents(
-      new TextInputBuilder().setCustomId('img').setLabel('URL Imagen Grande (opcional)').setPlaceholder('https://ejemplo.com/imagen.png').setStyle(TextInputStyle.Short).setValue(state.image || '').setRequired(false)
-    ),
-    new ActionRowBuilder().addComponents(
-      new TextInputBuilder().setCustomId('thumb').setLabel('URL Miniatura / Logo (opcional)').setPlaceholder('https://ejemplo.com/logo.png').setStyle(TextInputStyle.Short).setValue(state.thumbnail || '').setRequired(false)
-    ),
-    new ActionRowBuilder().addComponents(
-      new TextInputBuilder().setCustomId('ft').setLabel('Texto Footer Personalizado (opcional)').setPlaceholder('Texto al pie del anuncio...').setStyle(TextInputStyle.Short).setValue(state.footer || '').setRequired(false).setMaxLength(2048)
-    )
+    new ActionRowBuilder().addComponents(imgInput),
+    new ActionRowBuilder().addComponents(thumbInput),
+    new ActionRowBuilder().addComponents(footerInput)
   );
   return modal;
 }
 
 client.on(Events.InteractionCreate, async interaction => {
   try {
-    // 1. Slash command /hz
+    // 1. Slash command /hz (Panel interactivo completo)
     if (interaction.isChatInputCommand() && interaction.commandName === 'hz') {
-      if (interaction.channelId !== config.channels.command) {
+      if (!canUseAnnouncements(interaction)) {
         return interaction.reply({
-          content: `❌ Usa este comando en el canal asignado <#${config.channels.command}>`,
+          content: `❌ Necesitas permisos de Staff/Admin o usar este comando en <#${config.channels.command}>`,
           flags: [MessageFlags.Ephemeral]
         });
       }
       const state = getUserState(interaction.user.id);
+      if (interaction.guild && !interaction.guild.channels.cache.has(state.targetChannel)) {
+        state.targetChannel = resolveDefaultChannelId(interaction.guild, interaction.channelId);
+      }
       return interaction.reply({
         embeds: getDashboardEmbeds(state, state.lang),
-        components: buildDashboardComponents(state, state.lang),
+        components: buildDashboardComponents(state, state.lang, interaction.guild),
         flags: [MessageFlags.Ephemeral]
+      });
+    }
+
+    // 1.2 Slash command /anuncio (Publicación directa rápida)
+    if (interaction.isChatInputCommand() && interaction.commandName === 'anuncio') {
+      if (!canUseAnnouncements(interaction)) {
+        return interaction.reply({
+          content: '❌ No tienes permisos para publicar anuncios.',
+          flags: [MessageFlags.Ephemeral]
+        });
+      }
+      await interaction.deferReply({ flags: [MessageFlags.Ephemeral] });
+
+      const titulo = interaction.options.getString('titulo', true);
+      const mensajeRaw = interaction.options.getString('mensaje', true);
+      const mensaje = mensajeRaw.replace(/\\n/g, '\n');
+      const canalOpt = interaction.options.getChannel('canal');
+      const mencionOpt = interaction.options.getString('mencion');
+      const tipoOpt = interaction.options.getString('tipo') || 'promotional';
+      const imagenOpt = interaction.options.getString('imagen');
+      const miniaturaOpt = interaction.options.getString('miniatura');
+      const footerOpt = interaction.options.getString('footer');
+
+      const targetChannelId = canalOpt
+        ? canalOpt.id
+        : resolveDefaultChannelId(interaction.guild, interaction.channelId);
+
+      let mention = null;
+      if (mencionOpt === 'everyone') mention = '@everyone';
+      else if (mencionOpt === 'here') mention = '@here';
+
+      const payloadState = {
+        lang: 'es',
+        type: tipoOpt,
+        title: titulo,
+        description: mensaje,
+        mention,
+        image: imagenOpt ? imagenOpt.trim() : null,
+        thumbnail: miniaturaOpt ? miniaturaOpt.trim() : null,
+        footer: footerOpt ? footerOpt.trim() : null,
+        url: null,
+        fields: [],
+        color: config.colors.primary
+      };
+
+      const res = await publishAnnouncementToChannel(interaction.guild, targetChannelId, payloadState, 'es');
+      if (!res.ok) {
+        return interaction.editReply({ content: res.error });
+      }
+      return interaction.editReply({
+        content: `✅ ¡Anuncio publicado en <#${res.channel.id}>! ([Ver mensaje](${res.sentMessage.url}))`
       });
     }
 
@@ -304,9 +493,10 @@ client.on(Events.InteractionCreate, async interaction => {
     if (interaction.isStringSelectMenu() && interaction.customId === 'db_type') {
       const state = getUserState(interaction.user.id);
       state.type = interaction.values[0];
+      saveDrafts();
       return interaction.update({
         embeds: getDashboardEmbeds(state, state.lang),
-        components: buildDashboardComponents(state, state.lang)
+        components: buildDashboardComponents(state, state.lang, interaction.guild)
       });
     }
 
@@ -314,19 +504,21 @@ client.on(Events.InteractionCreate, async interaction => {
     if (interaction.isStringSelectMenu() && interaction.customId === 'db_lang') {
       const state = getUserState(interaction.user.id);
       state.lang = interaction.values[0];
+      saveDrafts();
       return interaction.update({
         embeds: getDashboardEmbeds(state, state.lang),
-        components: buildDashboardComponents(state, state.lang)
+        components: buildDashboardComponents(state, state.lang, interaction.guild)
       });
     }
 
-    // 3. Channel Change
-    if (interaction.isStringSelectMenu() && interaction.customId === 'db_channel') {
+    // 3. Channel Change (soporta ChannelSelectMenu y StringSelectMenu)
+    if ((interaction.isChannelSelectMenu() || interaction.isStringSelectMenu()) && interaction.customId === 'db_channel') {
       const state = getUserState(interaction.user.id);
       state.targetChannel = interaction.values[0];
+      saveDrafts();
       return interaction.update({
         embeds: getDashboardEmbeds(state, state.lang),
-        components: buildDashboardComponents(state, state.lang)
+        components: buildDashboardComponents(state, state.lang, interaction.guild)
       });
     }
 
@@ -343,6 +535,7 @@ client.on(Events.InteractionCreate, async interaction => {
         if (!interaction.guild) {
           return interaction.reply({ content: '❌ Este comando debe ejecutarse en un servidor.', flags: [MessageFlags.Ephemeral] });
         }
+        await interaction.deferUpdate();
         const allRoles = await interaction.guild.roles.fetch();
         const validRoles = Array.from(allRoles.values())
           .filter(r => r.name !== '@everyone')
@@ -365,15 +558,16 @@ client.on(Events.InteractionCreate, async interaction => {
           .setPlaceholder('Selecciona el rol del servidor...')
           .addOptions(roleOptions);
 
-        return interaction.update({
+        return interaction.editReply({
           embeds: getDashboardEmbeds(state, state.lang),
           components: [new ActionRowBuilder().addComponents(roleSelect)]
         });
       }
 
+      saveDrafts();
       return interaction.update({
         embeds: getDashboardEmbeds(state, state.lang),
-        components: buildDashboardComponents(state, state.lang)
+        components: buildDashboardComponents(state, state.lang, interaction.guild)
       });
     }
 
@@ -390,14 +584,16 @@ client.on(Events.InteractionCreate, async interaction => {
       }
 
       state.mention = `<@&${val}>`;
+      saveDrafts();
       return interaction.update({
         embeds: getDashboardEmbeds(state, state.lang),
-        components: buildDashboardComponents(state, state.lang)
+        components: buildDashboardComponents(state, state.lang, interaction.guild)
       });
     }
 
     // Role search modal submit
     if (interaction.isModalSubmit() && interaction.customId === 'db_modal_search_role') {
+      await interaction.deferUpdate();
       const state = getUserState(interaction.user.id);
       const query = interaction.fields.getTextInputValue('q').trim().toLowerCase();
 
@@ -412,9 +608,10 @@ client.on(Events.InteractionCreate, async interaction => {
         }
       }
 
-      return interaction.update({
+      saveDrafts();
+      return interaction.editReply({
         embeds: getDashboardEmbeds(state, state.lang),
-        components: buildDashboardComponents(state, state.lang)
+        components: buildDashboardComponents(state, state.lang, interaction.guild)
       });
     }
 
@@ -436,9 +633,10 @@ client.on(Events.InteractionCreate, async interaction => {
         state.themeName = theme.name;
       }
 
+      saveDrafts();
       return interaction.update({
         embeds: getDashboardEmbeds(state, state.lang),
-        components: buildDashboardComponents(state, state.lang)
+        components: buildDashboardComponents(state, state.lang, interaction.guild)
       });
     }
 
@@ -453,9 +651,10 @@ client.on(Events.InteractionCreate, async interaction => {
         state.themeName = `🎨 Custom ${hex.toUpperCase()}`;
       }
 
+      saveDrafts();
       return interaction.update({
         embeds: getDashboardEmbeds(state, state.lang),
-        components: buildDashboardComponents(state, state.lang)
+        components: buildDashboardComponents(state, state.lang, interaction.guild)
       });
     }
 
@@ -473,9 +672,10 @@ client.on(Events.InteractionCreate, async interaction => {
         state.templateName = val.toUpperCase();
       }
 
+      saveDrafts();
       return interaction.update({
         embeds: getDashboardEmbeds(state, state.lang),
-        components: buildDashboardComponents(state, state.lang)
+        components: buildDashboardComponents(state, state.lang, interaction.guild)
       });
     }
 
@@ -531,7 +731,7 @@ client.on(Events.InteractionCreate, async interaction => {
       return interaction.update({
         content: null,
         embeds: getDashboardEmbeds(state, state.lang),
-        components: buildDashboardComponents(state, state.lang)
+        components: buildDashboardComponents(state, state.lang, interaction.guild)
       });
     }
 
@@ -540,7 +740,6 @@ client.on(Events.InteractionCreate, async interaction => {
       const state = getUserState(interaction.user.id);
       state.title = interaction.fields.getTextInputValue('t');
       state.description = interaction.fields.getTextInputValue('d');
-      state.url = (interaction.fields.getTextInputValue('url') || '').trim() || null;
       state.image = (interaction.fields.getTextInputValue('img') || '').trim() || null;
       state.thumbnail = (interaction.fields.getTextInputValue('thumb') || '').trim() || null;
       state.footer = (interaction.fields.getTextInputValue('ft') || '').trim() || null;
@@ -548,37 +747,41 @@ client.on(Events.InteractionCreate, async interaction => {
 
       return interaction.update({
         embeds: getDashboardEmbeds(state, state.lang),
-        components: buildDashboardComponents(state, state.lang)
+        components: buildDashboardComponents(state, state.lang, interaction.guild)
       });
     }
 
-    // 8. Extra Fields Button -> Must show modal directly (NO defer)
+    // 8. Extra Fields + URL Button -> Must show modal directly (NO defer, máx 5 rows)
     if (interaction.isButton() && interaction.customId === 'db_btn_fields') {
       const state = getUserState(interaction.user.id);
-      const modal = new ModalBuilder().setCustomId('db_modal_fields').setTitle('Configurar Campos Adicionales');
+      const modal = new ModalBuilder().setCustomId('db_modal_fields').setTitle('Campos Extra y Enlace');
 
-      const f1_name = state.fields[0] ? state.fields[0].name : '';
-      const f1_val = state.fields[0] ? state.fields[0].value : '';
-      const f2_name = state.fields[1] ? state.fields[1].name : '';
-      const f2_val = state.fields[1] ? state.fields[1].value : '';
+      const f1_name = state.fields[0] ? String(state.fields[0].name).slice(0, 256) : '';
+      const f1_val = state.fields[0] ? String(state.fields[0].value).slice(0, 1024) : '';
+      const f2_name = state.fields[1] ? String(state.fields[1].name).slice(0, 256) : '';
+      const f2_val = state.fields[1] ? String(state.fields[1].value).slice(0, 1024) : '';
 
-      const f1t = new TextInputBuilder().setCustomId('f1_t').setLabel('Campo 1 - Nombre (ej: 📅 Fecha & Hora)').setStyle(TextInputStyle.Short).setRequired(false);
+      const f1t = new TextInputBuilder().setCustomId('f1_t').setLabel('Campo 1 - Nombre (ej: 📅 Fecha & Hora)').setStyle(TextInputStyle.Short).setRequired(false).setMaxLength(256);
       if (f1_name) f1t.setValue(f1_name);
 
-      const f1v = new TextInputBuilder().setCustomId('f1_v').setLabel('Campo 1 - Valor (ej: 12/09/2026 20:00)').setStyle(TextInputStyle.Short).setRequired(false);
+      const f1v = new TextInputBuilder().setCustomId('f1_v').setLabel('Campo 1 - Valor (ej: 12/09/2026 20:00)').setStyle(TextInputStyle.Short).setRequired(false).setMaxLength(1024);
       if (f1_val) f1v.setValue(f1_val);
 
-      const f2t = new TextInputBuilder().setCustomId('f2_t').setLabel('Campo 2 - Nombre (ej: 📍 Lugar)').setStyle(TextInputStyle.Short).setRequired(false);
+      const f2t = new TextInputBuilder().setCustomId('f2_t').setLabel('Campo 2 - Nombre (ej: 📍 Lugar)').setStyle(TextInputStyle.Short).setRequired(false).setMaxLength(256);
       if (f2_name) f2t.setValue(f2_name);
 
-      const f2v = new TextInputBuilder().setCustomId('f2_v').setLabel('Campo 2 - Valor (ej: Voz Principal)').setStyle(TextInputStyle.Short).setRequired(false);
+      const f2v = new TextInputBuilder().setCustomId('f2_v').setLabel('Campo 2 - Valor (ej: Voz Principal)').setStyle(TextInputStyle.Short).setRequired(false).setMaxLength(1024);
       if (f2_val) f2v.setValue(f2_val);
+
+      const urlInput = new TextInputBuilder().setCustomId('url').setLabel('URL Enlace en el Título (opcional)').setPlaceholder('https://ejemplo.com').setStyle(TextInputStyle.Short).setRequired(false);
+      if (state.url) urlInput.setValue(String(state.url).slice(0, 4000));
 
       modal.addComponents(
         new ActionRowBuilder().addComponents(f1t),
         new ActionRowBuilder().addComponents(f1v),
         new ActionRowBuilder().addComponents(f2t),
-        new ActionRowBuilder().addComponents(f2v)
+        new ActionRowBuilder().addComponents(f2v),
+        new ActionRowBuilder().addComponents(urlInput)
       );
 
       return interaction.showModal(modal);
@@ -604,11 +807,12 @@ client.on(Events.InteractionCreate, async interaction => {
       }
 
       state.fields = fields;
+      state.url = (interaction.fields.getTextInputValue('url') || '').trim() || null;
       saveDrafts();
 
       return interaction.update({
         embeds: getDashboardEmbeds(state, state.lang),
-        components: buildDashboardComponents(state, state.lang)
+        components: buildDashboardComponents(state, state.lang, interaction.guild)
       });
     }
 
@@ -616,53 +820,14 @@ client.on(Events.InteractionCreate, async interaction => {
     if (interaction.isButton() && interaction.customId === 'db_btn_send') {
       const state = getUserState(interaction.user.id);
       if (!state.title || !state.description) {
-        return interaction.showModal(buildContentModal(state, state.lang));
+        return interaction.showModal(buildContentModal(state));
       }
 
-      let channel = client.channels.cache.get(state.targetChannel);
-      if (!channel) {
-        try {
-          channel = await client.channels.fetch(state.targetChannel);
-        } catch (_) {}
-      }
+      await interaction.deferUpdate();
 
-      if (!channel) {
-        return interaction.reply({ content: '❌ No se encontró el canal de anuncios seleccionado.', flags: [MessageFlags.Ephemeral] });
-      }
-
-      // Check if mentioning a specific role that is not mentionable and temporarily toggle it
-      let targetRole = null;
-      let toggledMentionable = false;
-      if (state.mention && state.mention.startsWith('<@&') && interaction.guild) {
-        const roleId = state.mention.replace(/[<@&>]/g, '');
-        try {
-          targetRole = interaction.guild.roles.cache.get(roleId) || await interaction.guild.roles.fetch(roleId);
-        } catch (_) {}
-        if (targetRole && !targetRole.mentionable) {
-          try {
-            await targetRole.setMentionable(true);
-            toggledMentionable = true;
-          } catch (e) {
-            console.error('No se pudo activar mentionable temporalmente:', e.message);
-          }
-        }
-      }
-
-      const sendOptions = {
-        embeds: [buildEmbed(state, state.lang)],
-        allowedMentions: { parse: ['everyone', 'roles', 'users'] }
-      };
-      if (state.mention) {
-        sendOptions.content = state.mention;
-      }
-
-      await channel.send(sendOptions);
-
-      // Revert mentionable setting
-      if (targetRole && toggledMentionable) {
-        try {
-          await targetRole.setMentionable(false);
-        } catch (_) {}
+      const res = await publishAnnouncementToChannel(interaction.guild, state.targetChannel, state, state.lang);
+      if (!res.ok) {
+        return interaction.followUp({ content: res.error, flags: [MessageFlags.Ephemeral] });
       }
 
       // Save values before reset for the success embed
@@ -685,9 +850,9 @@ client.on(Events.InteractionCreate, async interaction => {
       const successEmbed = new EmbedBuilder()
         .setColor(config.colors.success)
         .setTitle('🎉 ¡Anuncio Publicado Exitosamente!')
-        .setDescription(`Tu anuncio ha sido enviado y publicado correctamente en el canal <#${channel.id}>.`)
+        .setDescription(`Tu anuncio ha sido enviado y publicado correctamente en <#${res.channel.id}>.\n🔗 [Ir al anuncio](${res.sentMessage.url})`)
         .addFields(
-          { name: '📢 Canal Destino', value: `<#${channel.id}>`, inline: true },
+          { name: '📢 Canal Destino', value: `<#${res.channel.id}>`, inline: true },
           { name: '🔔 Mención Utilizada', value: usedMention || 'Sin mención', inline: true },
           { name: '🎨 Tema / Color', value: usedThemeName || '🔵 Azul', inline: true }
         )
@@ -698,7 +863,7 @@ client.on(Events.InteractionCreate, async interaction => {
         new ButtonBuilder().setCustomId('db_btn_return').setLabel('✨ Volver al Panel de Control / Editar').setStyle(ButtonStyle.Primary)
       );
 
-      return interaction.update({
+      return interaction.editReply({
         content: null,
         embeds: [successEmbed],
         components: [returnRow]
@@ -711,7 +876,7 @@ client.on(Events.InteractionCreate, async interaction => {
       return interaction.update({
         content: null,
         embeds: getDashboardEmbeds(state, state.lang),
-        components: buildDashboardComponents(state, state.lang)
+        components: buildDashboardComponents(state, state.lang, interaction.guild)
       });
     }
 
@@ -728,8 +893,11 @@ client.on(Events.InteractionCreate, async interaction => {
   } catch (error) {
     console.error('Error en interacción:', error);
     try {
+      const errMsg = `❌ Error al procesar esta acción: ${error?.message || 'Error desconocido'}`.slice(0, 1900);
       if (!interaction.replied && !interaction.deferred) {
-        await interaction.reply({ content: '❌ Ocurrió un error al procesar esta acción.', flags: [MessageFlags.Ephemeral] });
+        await interaction.reply({ content: errMsg, flags: [MessageFlags.Ephemeral] });
+      } else {
+        await interaction.followUp({ content: errMsg, flags: [MessageFlags.Ephemeral] });
       }
     } catch (_) {}
   }

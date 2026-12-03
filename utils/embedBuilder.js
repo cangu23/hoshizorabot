@@ -144,21 +144,28 @@ class AnnouncementEmbedBuilder {
     } = options;
 
     const t = this.getText(lang);
+    const safeTitle = String(title || t.defaultFooter).slice(0, 256);
+    const safeDescription = String(description || '').slice(0, 4096);
+    const safeFooter = footer && String(footer).trim()
+      ? String(footer).trim().slice(0, 2048)
+      : t.defaultFooter;
 
     const embed = new EmbedBuilder()
-      .setColor(color)
-      .setTitle(title || t.defaultFooter)
-      .setDescription(description || '');
+      .setColor(color || config.colors.primary)
+      .setTitle(safeTitle)
+      .setDescription(safeDescription);
 
     if (isValidUrl(url)) embed.setURL(url);
     if (isValidUrl(image)) embed.setImage(image);
     if (isValidUrl(thumbnail)) embed.setThumbnail(thumbnail);
-    if (fields.length > 0) {
-      const formattedFields = fields.map(f => {
-        const isLongOrTimestamp = (f.value || '').includes('<t:') || (f.value || '').length > 25;
+    if (Array.isArray(fields) && fields.length > 0) {
+      const formattedFields = fields.slice(0, 25).map(f => {
+        const name = String(f.name || 'Campo').slice(0, 256) || 'Campo';
+        const value = String(f.value || '—').slice(0, 1024) || '—';
+        const isLongOrTimestamp = value.includes('<t:') || value.length > 25;
         return {
-          name: f.name,
-          value: f.value,
+          name,
+          value,
           inline: isLongOrTimestamp ? false : (f.inline !== undefined ? f.inline : true)
         };
       });
@@ -169,12 +176,12 @@ class AnnouncementEmbedBuilder {
     if (author) {
       if (typeof author === 'string') {
         embed.setAuthor({
-          name: author,
+          name: author.slice(0, 256),
           iconURL: isValidUrl(authorAvatar) ? authorAvatar : undefined
         });
       } else if (typeof author === 'object' && author.name) {
         embed.setAuthor({
-          name: author.name,
+          name: String(author.name).slice(0, 256),
           iconURL: isValidUrl(author.icon) ? author.icon : (isValidUrl(authorAvatar) ? authorAvatar : undefined),
           url: isValidUrl(author.url) ? author.url : undefined
         });
@@ -182,7 +189,7 @@ class AnnouncementEmbedBuilder {
     }
 
     embed.setFooter({
-      text: footer,
+      text: safeFooter,
       iconURL: 'https://cdn-icons-png.flaticon.com/512/3135/3135783.png'
     });
 
