@@ -156,6 +156,133 @@ const commands = [
     ]
   },
   {
+    name: 'instagram',
+    type: ApplicationCommandType.ChatInput,
+    description: 'Configura y gestiona anuncios automáticos de Instagram en Discord',
+    default_member_permissions: String(PermissionFlagsBits.ManageMessages),
+    options: [
+      {
+        name: 'configurar',
+        description: 'Configura el canal, cuenta, mención o feed RSS de Instagram',
+        type: ApplicationCommandOptionType.Subcommand,
+        options: [
+          {
+            name: 'canal',
+            description: 'Canal de Discord donde se anunciarán las publicaciones',
+            type: ApplicationCommandOptionType.Channel,
+            channel_types: [ChannelType.GuildText, ChannelType.GuildAnnouncement],
+            required: true
+          },
+          {
+            name: 'cuenta',
+            description: 'Usuario de Instagram (con o sin @, ej: gremioestelar)',
+            type: ApplicationCommandOptionType.String,
+            required: false
+          },
+          {
+            name: 'mencion',
+            description: 'Ping por defecto al publicar desde Instagram',
+            type: ApplicationCommandOptionType.String,
+            required: false,
+            choices: [
+              { name: '📢 @everyone', value: 'everyone' },
+              { name: '🔔 @here', value: 'here' },
+              { name: '❌ Sin mención', value: 'none' }
+            ]
+          },
+          {
+            name: 'rol',
+            description: 'Rol específico a mencionar (anula la opción mencion)',
+            type: ApplicationCommandOptionType.Role,
+            required: false
+          },
+          {
+            name: 'rss_url',
+            description: 'URL de feed RSS/Atom (ej: RSS.app, RSSHub o FetchRSS)',
+            type: ApplicationCommandOptionType.String,
+            required: false
+          },
+          {
+            name: 'mensaje',
+            description: 'Encabezado personalizado del anuncio de Instagram',
+            type: ApplicationCommandOptionType.String,
+            required: false
+          }
+        ]
+      },
+      {
+        name: 'estado',
+        description: 'Muestra la configuración de Instagram y la URL privada del Webhook',
+        type: ApplicationCommandOptionType.Subcommand
+      },
+      {
+        name: 'probar',
+        description: 'Envía un anuncio de prueba de Instagram al canal configurado',
+        type: ApplicationCommandOptionType.Subcommand
+      },
+      {
+        name: 'comprobar',
+        description: 'Busca publicaciones nuevas ahora (si usas RSS o Graph API)',
+        type: ApplicationCommandOptionType.Subcommand,
+        options: [
+          {
+            name: 'publicar_ultimo',
+            description: 'Si es la primera revisión, publicar también el post más reciente',
+            type: ApplicationCommandOptionType.Boolean,
+            required: false
+          }
+        ]
+      },
+      {
+        name: 'publicar',
+        description: 'Comparte manualmente un post o reel de Instagram en Discord en 1 paso',
+        type: ApplicationCommandOptionType.Subcommand,
+        options: [
+          {
+            name: 'url',
+            description: 'Enlace al post o reel de Instagram (https://www.instagram.com/...)',
+            type: ApplicationCommandOptionType.String,
+            required: true
+          },
+          {
+            name: 'descripcion',
+            description: 'Texto o descripción del post (opcional)',
+            type: ApplicationCommandOptionType.String,
+            required: false
+          },
+          {
+            name: 'adjunto',
+            description: 'Imagen o portada del post desde tu PC o celular',
+            type: ApplicationCommandOptionType.Attachment,
+            required: false
+          },
+          {
+            name: 'imagen',
+            description: 'URL directa de la imagen (si no subes adjunto)',
+            type: ApplicationCommandOptionType.String,
+            required: false
+          },
+          {
+            name: 'cuenta',
+            description: 'Usuario @cuenta de Instagram (opcional)',
+            type: ApplicationCommandOptionType.String,
+            required: false
+          }
+        ]
+      },
+      {
+        name: 'activar',
+        description: 'Activa las publicaciones automáticas de Instagram',
+        type: ApplicationCommandOptionType.Subcommand
+      },
+      {
+        name: 'pausar',
+        description: 'Pausa temporalmente las publicaciones automáticas de Instagram',
+        type: ApplicationCommandOptionType.Subcommand
+      }
+    ]
+  },
+  {
     name: '📢 Publicar como Anuncio',
     type: ApplicationCommandType.Message,
     default_member_permissions: String(PermissionFlagsBits.ManageMessages)

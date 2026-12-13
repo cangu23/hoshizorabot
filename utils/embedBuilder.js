@@ -171,32 +171,39 @@ class AnnouncementEmbedBuilder {
       : `<#${config.channels.announcements.hoshizora}>`;
     const mentionText = settings.mention || '❌ Sin Mención';
     const themeName = settings.themeName || '✦ Violeta Estelar';
-    const fieldsCount = (settings.fields || []).length;
+
     const extras = [];
+    if (settings.templateName && settings.templateName !== 'Ninguna') {
+      extras.push(`Plantilla: ${settings.templateName}`);
+    }
+    const fieldsCount = (settings.fields || []).length;
     if (fieldsCount > 0) extras.push(`${fieldsCount} campo(s)`);
     if (settings.buttonUrl && settings.buttonText) extras.push(`Botón: ${settings.buttonText}`);
     if (settings.image) extras.push('🖼️ Imagen');
 
-    const statusLine = settings.title && settings.description
-      ? '✅ **Vista previa lista abajo** — Pulsa **📤 Publicar** o sigue editando.'
-      : '📝 Pulsa **Redactar** (o carga una plantilla en **🎨 Formato / Plantillas**).';
+    const hasDraft = Boolean(settings.title && settings.description);
+    const statusLine = hasDraft
+      ? '✅ **Vista previa lista abajo** — Revisa que todo esté bien y pulsa **📤 Publicar** (o **⏰ Programar**).'
+      : '**Paso 1:** Elige canal, mención y estilo abajo.\n**Paso 2:** Pulsa **📝 Escribir** para poner tu texto.\n**Paso 3:** Revisa la vista previa y pulsa **📤 Publicar**.';
 
     const resolvedIcon = isValidHttpUrl(botIcon) ? botIcon : undefined;
+
+    const fields = [
+      { name: '📢 Canal', value: channelName, inline: true },
+      { name: '🔔 Mención', value: mentionText, inline: true },
+      { name: '🎨 Estilo', value: `${typeText}\n${themeName}`, inline: true }
+    ];
+    if (extras.length > 0) {
+      fields.push({ name: '🧩 Extras', value: extras.join(' · ').slice(0, 1024), inline: false });
+    }
 
     const embed = new EmbedBuilder()
       .setColor(settings.color || config.colors.stellar || config.colors.primary)
       .setTitle('✦ Panel de Anuncios · Hoshizora Maid')
-      .setDescription(`${statusLine}`)
-      .addFields(
-        { name: '📌 Tipo', value: typeText, inline: true },
-        { name: '📢 Canal Destino', value: channelName, inline: true },
-        { name: '🔔 Mención', value: mentionText, inline: true },
-        { name: '🎨 Color', value: themeName, inline: true },
-        { name: '💾 Plantilla', value: settings.templateName || 'Ninguna', inline: true },
-        { name: '🧩 Extras', value: extras.length ? extras.join(' · ') : 'Ninguno', inline: true }
-      )
+      .setDescription(statusLine)
+      .addFields(fields)
       .setFooter({
-        text: '✦ Usa los menús de abajo o /anuncio para publicar en 1 paso',
+        text: '✦ Tip: Usa /anuncio para publicar en 1 paso con imagen desde tu PC/celular',
         ...(resolvedIcon ? { iconURL: resolvedIcon } : {})
       })
       .setTimestamp();

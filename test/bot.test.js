@@ -22,6 +22,14 @@ const {
 } = require('../utils/formatting');
 const scheduler = require('../utils/scheduler');
 const { commands } = require('../deploy-commands');
+const {
+  loadInstagramState,
+  parseInstagramFeedXml,
+  normalizeWebhookPost,
+  buildInstagramAnnouncement,
+  handleInstagramWebhook
+} = require('../modules/instagramWatcher');
+const { EventEmitter } = require('events');
 
 test('Discord modals never exceed 5 ActionRows', () => {
   const state = {
@@ -56,12 +64,19 @@ test('Discord modals never exceed 5 ActionRows', () => {
   assert.equal(eModal.components.length, 5);
 });
 
-test('Dashboard components stay within 5 ActionRows', () => {
+test('Dashboard components stay simplified to 4 ActionRows', () => {
   const state = getDefaultState();
   const rows = buildDashboardComponents(state, 'es', null);
-  assert.equal(rows.length, 5);
-  const channelRow = rows[1].toJSON();
+  assert.equal(rows.length, 4);
+  const channelRow = rows[0].toJSON();
   assert.equal(channelRow.components[0].type, 8); // ChannelSelect
+  const mentionRow = rows[1].toJSON();
+  assert.equal(mentionRow.components[0].custom_id, 'db_mention');
+  const styleRow = rows[2].toJSON();
+  assert.equal(styleRow.components[0].type, 3); // StringSelect
+  assert.equal(styleRow.components[0].custom_id, 'db_style');
+  const buttonRow = rows[3].toJSON();
+  assert.equal(buttonRow.components.length, 5);
 });
 
 test('EmbedBuilder handles null footer and oversized content safely', () => {
@@ -161,19 +176,179 @@ test('Scheduler persists and executes due jobs', async () => {
   }
 });
 
-test('Slash commands schema places required options before optional options', () => {
+function assertOptionsOrdering(options, ctx) {
+  if (!Array.isArray(options)) return;
+  let seenOptional = false;
+  for (const opt of options) {
+    if (opt.required) {
+      assert.equal(seenOptional, false, `Required option ${opt.name} in ${ctx} came after optional`);
+    } else if (opt.type !== 1 && opt.type !== 2) {
+      seenOptional = true;
+    }
+    if (Array.isArray(opt.options)) {
+      assertOptionsOrdering(opt.options, `${ctx} ${opt.name}`);
+    }
+  }
+}
+
+test('Slash commands schema places required options before optional options and registers /instagram', () => {
   const names = commands.map(c => c.name);
   assert.equal(new Set(names).size, names.length);
+  assert.ok(names.includes('instagram'));
+
+  const igCmd = commands.find(c => c.name === 'instagram');
+  const igSubs = igCmd.options.map(o => o.name);
+  assert.deepEqual(igSubs, ['configurar', 'estado', 'probar', 'comprobar', 'publicar', 'activar', 'pausar']);
 
   for (const cmd of commands) {
-    if (!cmd.options) continue;
-    let seenOptional = false;
-    for (const opt of cmd.options) {
-      if (opt.required) {
-        assert.equal(seenOptional, false, `Required option ${opt.name} in /${cmd.name} came after optional`);
-      } else if (opt.type !== 1) {
-        seenOptional = true;
+    assertOptionsOrdering(cmd.options, `/${cmd.name}`);
+  }
+});
+
+test('Instagram parser supports RSS 2.0 and Atom with Reel detection', () => {
+  const rssXml = `<?xml version="1.0" encoding="UTF-8"?>
+  <rss version="2.0" xmlns:media="http://search.yahoo.com/mrss/">
+    <channel>
+      <item>
+        <guid>ig_post_1</guid>
+        <link>https://www.instagram.com/p/ABC123/</link>
+        <description><![CDATA[Hola &amp; bienvenidos<br/>al Gremio!]]></description>
+        <media:content url="https://cdn.example.com/photo.jpg" medium="image" />
+        <pubDate>Sun, 13 Dec 2026 12:00:00 GMT</pubDate>
+      </item>
+    </channel>
+  </rss>`;
+
+  const rssPosts = parseInstagramFeedXml(rssXml, 'gremioestelar');
+  assert.equal(rssPosts.length, 1);
+  assert.equal(rssPosts[0].id, 'ig_post_1');
+  assert.equal(rssPosts[0].url, 'https://www.instagram.com/p/ABC123/');
+  assert.equal(rssPosts[0].caption, 'Hola & bienvenidos\nal Gremio!');
+  assert.equal(rssPosts[0].imageUrl, 'https://cdn.example.com/photo.jpg');
+  assert.equal(rssPosts[0].mediaType, 'IMAGE');
+  assert.equal(rssPosts[0].username, 'gremioestelar');
+
+  const atomXml = `<?xml version="1.0" encoding="UTF-8"?>
+  <feed xmlns="http://www.w3.org/2005/Atom">
+    <entry>
+      <id>ig_reel_9</id>
+      <link href="https://www.instagram.com/reel/XYZ999/" />
+      <author><name>@hoshizora_maid</name></author>
+      <content type="html">&lt;p&gt;Nuevo reel del cafe&lt;/p&gt;&lt;img src="https://cdn.example.com/reel-thumb.jpg" /&gt;</content>
+      <updated>2026-12-13T14:00:00Z</updated>
+    </entry>
+  </feed>`;
+
+  const atomPosts = parseInstagramFeedXml(atomXml);
+  assert.equal(atomPosts.length, 1);
+  assert.equal(atomPosts[0].mediaType, 'REEL');
+  assert.equal(atomPosts[0].username, 'hoshizora_maid');
+  assert.equal(atomPosts[0].imageUrl, 'https://cdn.example.com/reel-thumb.jpg');
+  assert.equal(atomPosts[0].caption, 'Nuevo reel del cafe');
+});
+
+test('Instagram webhook normalizer and embed builder produce expected card + button', () => {
+  const post = normalizeWebhookPost({
+    post_url: 'https://www.instagram.com/reel/R123/',
+    photo_url: 'https://cdn.example.com/cover.png',
+    handle: '@gremioestelar',
+    text: '¡No te pierdas este reel!'
+  });
+
+  assert.equal(post.username, 'gremioestelar');
+  assert.equal(post.mediaType, 'REEL');
+  assert.equal(post.imageUrl, 'https://cdn.example.com/cover.png');
+
+  const { embed, components } = buildInstagramAnnouncement(post, { header: '📸 ¡Nueva publicación en Instagram!' });
+  const json = embed.toJSON();
+  assert.equal(json.color, 0xe1306c);
+  assert.equal(json.title, '🎬 ¡Nuevo Reel en Instagram!');
+  assert.equal(json.author.url, 'https://www.instagram.com/gremioestelar/');
+  assert.equal(json.image.url, 'https://cdn.example.com/cover.png');
+  assert.equal(components.length, 1);
+  const btn = components[0].toJSON().components[0];
+  assert.equal(btn.style, 5);
+  assert.equal(btn.label, '🎬 Ver Reel en Instagram');
+  assert.equal(btn.url, 'https://www.instagram.com/reel/R123/');
+});
+
+test('Instagram webhook handler authenticates secret, publishes, and deduplicates', async () => {
+  const tmpFile = path.join(os.tmpdir(), `hz-ig-test-${Date.now()}.json`);
+  try {
+    const state = loadInstagramState(tmpFile);
+    state.channelId = 'chan_ig_1';
+    state.webhookSecret = 'super-secret-token';
+    state.enabled = true;
+    state.mention = '@everyone';
+    require('../modules/instagramWatcher').saveInstagramState(state, tmpFile);
+
+    let sentCount = 0;
+    const mockChannel = {
+      id: 'chan_ig_1',
+      isTextBased: () => true,
+      send: async () => {
+        sentCount++;
+        return { url: `https://discord.com/channels/1/chan_ig_1/${sentCount}` };
       }
-    }
+    };
+    const mockClient = {
+      user: { displayAvatarURL: () => 'https://cdn.example.com/bot.png' },
+      channels: { cache: new Map([['chan_ig_1', mockChannel]]) }
+    };
+
+    const invokeWebhook = async ({ headers = {}, url = '/webhook/instagram', payload }) => {
+      const req = new EventEmitter();
+      req.method = 'POST';
+      req.url = url;
+      req.headers = headers;
+
+      let statusCode = 0;
+      let rawOut = '';
+      const res = {
+        writableEnded: false,
+        writeHead(code) { statusCode = code; },
+        end(chunk) { rawOut += chunk || ''; this.writableEnded = true; }
+      };
+
+      const promise = handleInstagramWebhook(req, res, mockClient, { filePath: tmpFile });
+      req.emit('data', Buffer.from(JSON.stringify(payload)));
+      req.emit('end');
+      await promise;
+      return { statusCode, json: JSON.parse(rawOut) };
+    };
+
+    const payload = {
+      id: 'post_dedupe_1',
+      url: 'https://www.instagram.com/p/Test1/',
+      caption: 'Hola Instagram',
+      image_url: 'https://cdn.example.com/1.jpg'
+    };
+
+    const unauthorized = await invokeWebhook({
+      headers: { 'x-webhook-secret': 'wrong' },
+      payload
+    });
+    assert.equal(unauthorized.statusCode, 401);
+    assert.equal(sentCount, 0);
+
+    const first = await invokeWebhook({
+      headers: { 'x-webhook-secret': 'super-secret-token' },
+      payload
+    });
+    assert.equal(first.statusCode, 200);
+    assert.equal(first.json.ok, true);
+    assert.equal(first.json.duplicate, false);
+    assert.equal(sentCount, 1);
+
+    const second = await invokeWebhook({
+      url: '/webhook/instagram?secret=super-secret-token',
+      payload
+    });
+    assert.equal(second.statusCode, 200);
+    assert.equal(second.json.ok, true);
+    assert.equal(second.json.duplicate, true);
+    assert.equal(sentCount, 1);
+  } finally {
+    if (fs.existsSync(tmpFile)) fs.unlinkSync(tmpFile);
   }
 });

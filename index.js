@@ -15,6 +15,7 @@ const {
   ButtonStyle,
   StringSelectMenuBuilder,
   ChannelSelectMenuBuilder,
+  RoleSelectMenuBuilder,
   EmbedBuilder,
   MessageFlags
 } = require('discord.js');
@@ -36,6 +37,60 @@ const {
 } = require('./utils/scheduler');
 const keepAlive = require('./keepAlive');
 const { registerAgentWorker } = require('./modules/agentWorker');
+const {
+  getInstagramState,
+  updateInstagramConfig,
+  getWebhookEndpointUrl,
+  publishInstagramPost,
+  checkInstagramUpdates,
+  handleInstagramWebhook,
+  startInstagramWatcher
+} = require('./modules/instagramWatcher');
+
+const STYLE_PRESETS = {
+  maid: {
+    type: 'special',
+    color: '#FF6B9D',
+    themeName: '🌸 Rosa Maid',
+    label: '🌸 Hoshizora Maid',
+    description: 'Estilo especial Rosa Maid'
+  },
+  promo: {
+    type: 'promotional',
+    color: '#8B5CF6',
+    themeName: '✦ Violeta Estelar',
+    label: '✦ Promocional Estelar',
+    description: 'Promociones y destacados (Violeta)'
+  },
+  event: {
+    type: 'event',
+    color: '#D4A030',
+    themeName: '⭐ Oro Estelar',
+    label: '🎪 Evento del Gremio',
+    description: 'Eventos, torneos y actividades (Oro)'
+  },
+  news: {
+    type: 'news',
+    color: '#00D4FF',
+    themeName: '🔵 Azul Cian',
+    label: '📋 Noticias / Aviso',
+    description: 'Comunicados oficiales del staff (Cian)'
+  },
+  alert: {
+    type: 'special',
+    color: '#FF2A6D',
+    themeName: '🔴 Carmesí',
+    label: '🔴 Alerta / Urgente',
+    description: 'Avisos urgentes o importantes (Rojo)'
+  },
+  green: {
+    type: 'promotional',
+    color: '#10B981',
+    themeName: '🟢 Esmeralda',
+    label: '🟢 Novedad / Logro',
+    description: 'Buenas noticias y logros (Esmeralda)'
+  }
+};
 
 const client = new Client({
   intents: [
@@ -249,19 +304,9 @@ async function publishAnnouncementToChannel(guild, channelId, state, lang = 'es'
 }
 
 function buildDashboardComponents(state, lang = 'es', guild = null) {
-  const typeSelect = new StringSelectMenuBuilder()
-    .setCustomId('db_type')
-    .setPlaceholder('📌 Seleccionar Tipo de Anuncio...')
-    .addOptions([
-      { label: '🎯 Promocional', description: 'Anuncios promocionales y visuales', value: 'promotional', default: state.type === 'promotional' },
-      { label: '🎪 Evento', description: 'Eventos del gremio, torneos o reuniones', value: 'event', default: state.type === 'event' },
-      { label: '📋 Noticias', description: 'Noticias e información oficial del staff', value: 'news', default: state.type === 'news' },
-      { label: '⭐ Especial', description: 'Anuncios especiales (Maid Café / Destacados)', value: 'special', default: state.type === 'special' }
-    ]);
-
   const channelSelect = new ChannelSelectMenuBuilder()
     .setCustomId('db_channel')
-    .setPlaceholder('📢 Seleccionar Canal Destino...')
+    .setPlaceholder('📢 1. Elegir Canal Destino...')
     .setChannelTypes(ChannelType.GuildText, ChannelType.GuildAnnouncement)
     .setMinValues(1)
     .setMaxValues(1);
@@ -274,44 +319,55 @@ function buildDashboardComponents(state, lang = 'es', guild = null) {
 
   const mentionSelect = new StringSelectMenuBuilder()
     .setCustomId('db_mention')
-    .setPlaceholder('🔔 Seleccionar Mención...')
+    .setPlaceholder('🔔 2. ¿A quién avisar?...')
     .addOptions([
       { label: '📢 @everyone', description: 'Notificar a todos los miembros', value: 'everyone', default: state.mention === '@everyone' },
-      { label: '🔔 @here', description: 'Notificar a miembros conectados', value: 'here', default: state.mention === '@here' },
-      { label: '🎭 Mencionar Rol del Servidor', description: 'Seleccionar un rol específico', value: 'role', default: state.mention != null && state.mention.startsWith('<@&') },
-      { label: '❌ Sin Mención', description: 'Publicar sin pings', value: 'none', default: state.mention === null }
+      { label: '🔔 @here', description: 'Notificar solo a miembros conectados', value: 'here', default: state.mention === '@here' },
+      { label: '🎭 Elegir Rol del Servidor', description: 'Seleccionar un rol específico', value: 'role', default: state.mention != null && state.mention.startsWith('<@&') },
+      { label: '❌ Sin Mención', description: 'Publicar sin hacer pings', value: 'none', default: state.mention === null }
     ]);
 
-  const themeOptions = Object.entries(config.themes).map(([key, th]) => ({
-    label: th.name,
+  let matchedStyle = null;
+  for (const [key, preset] of Object.entries(STYLE_PRESETS)) {
+    if (
+      state.type === preset.type &&
+      state.color?.toLowerCase() === preset.color.toLowerCase()
+    ) {
+      matchedStyle = key;
+      break;
+    }
+  }
+
+  const styleOptions = Object.entries(STYLE_PRESETS).map(([key, preset]) => ({
+    label: preset.label,
+    description: preset.description,
     value: key,
-    default: state.color?.toLowerCase() === th.hex.toLowerCase()
+    default: matchedStyle === key
   }));
-  themeOptions.push({
-    label: '🎨 Código HEX Personalizado',
-    description: 'Ingresar código HEX (#8B5CF6)',
+  styleOptions.push({
+    label: '🎨 Color HEX Personalizado',
+    description: 'Ingresar un código HEX propio (#8B5CF6)',
     value: 'custom_hex',
     default: false
   });
 
-  const themeSelect = new StringSelectMenuBuilder()
-    .setCustomId('db_theme')
-    .setPlaceholder('🎨 Seleccionar Color...')
-    .addOptions(themeOptions.slice(0, 25));
+  const styleSelect = new StringSelectMenuBuilder()
+    .setCustomId('db_style')
+    .setPlaceholder('🎨 3. Estilo y Color del Anuncio...')
+    .addOptions(styleOptions);
 
   const buttonsRow = new ActionRowBuilder().addComponents(
-    new ButtonBuilder().setCustomId('db_btn_redact').setLabel('📝 Redactar').setStyle(ButtonStyle.Primary),
-    new ButtonBuilder().setCustomId('db_btn_format').setLabel('🎨 Plantillas y Más').setStyle(ButtonStyle.Secondary),
-    new ButtonBuilder().setCustomId('db_btn_fields').setLabel('📌 Campos / Botón').setStyle(ButtonStyle.Secondary),
+    new ButtonBuilder().setCustomId('db_btn_redact').setLabel('📝 Escribir').setStyle(ButtonStyle.Primary),
     new ButtonBuilder().setCustomId('db_btn_send').setLabel('📤 Publicar').setStyle(ButtonStyle.Success),
+    new ButtonBuilder().setCustomId('db_btn_schedule').setLabel('⏰ Programar').setStyle(ButtonStyle.Secondary),
+    new ButtonBuilder().setCustomId('db_btn_format').setLabel('✨ Más Opciones').setStyle(ButtonStyle.Secondary),
     new ButtonBuilder().setCustomId('db_btn_cancel').setLabel('❌ Cerrar').setStyle(ButtonStyle.Danger)
   );
 
   return [
-    new ActionRowBuilder().addComponents(typeSelect),
     new ActionRowBuilder().addComponents(channelSelect),
     new ActionRowBuilder().addComponents(mentionSelect),
-    new ActionRowBuilder().addComponents(themeSelect),
+    new ActionRowBuilder().addComponents(styleSelect),
     buttonsRow
   ];
 }
@@ -480,9 +536,9 @@ function buildEditMessageModal(channelId, messageId, existingEmbed) {
 function buildToolsView(state) {
   const formatEmbed = new EmbedBuilder()
     .setColor(state.color || config.colors.stellar)
-    .setTitle('🎨 Plantillas, Formato y Programación')
+    .setTitle('✨ Más Opciones: Plantillas, Botón y Formato')
     .setDescription(
-      'Carga una plantilla lista para **Hoshizora Maid / Gremio**, formatea negritas automáticamente o programa este anuncio para más tarde.\n\n' +
+      'Carga una plantilla lista para **Hoshizora Maid / Gremio**, añade campos o un botón con enlace, o formatea negritas automáticamente.\n\n' +
       '**Atajos de Markdown en Discord:**\n' +
       '• `**negrita**` · `*cursiva*` · `__subrayado__`\n' +
       '• `# Título` · `> Cita destacada` · `[Texto](https://url)`'
@@ -502,10 +558,10 @@ function buildToolsView(state) {
     ]);
 
   const actionRow = new ActionRowBuilder().addComponents(
+    new ButtonBuilder().setCustomId('db_btn_fields').setLabel('📌 Campos / Botón').setStyle(ButtonStyle.Primary),
     new ButtonBuilder().setCustomId('db_btn_auto_format').setLabel('✨ Auto-Negritas').setStyle(ButtonStyle.Success),
-    new ButtonBuilder().setCustomId('db_btn_schedule').setLabel('⏰ Programar').setStyle(ButtonStyle.Primary),
-    new ButtonBuilder().setCustomId('db_btn_clear_draft').setLabel('🧹 Limpiar Borrador').setStyle(ButtonStyle.Danger),
-    new ButtonBuilder().setCustomId('db_btn_return').setLabel('🔙 Volver al Panel').setStyle(ButtonStyle.Secondary)
+    new ButtonBuilder().setCustomId('db_btn_clear_draft').setLabel('🧹 Limpiar').setStyle(ButtonStyle.Danger),
+    new ButtonBuilder().setCustomId('db_btn_return').setLabel('🔙 Volver').setStyle(ButtonStyle.Secondary)
   );
 
   return {
@@ -520,8 +576,9 @@ function buildToolsView(state) {
 function registerHandlers() {
   client.once(Events.ClientReady, async c => {
     console.log(`✅ Bot listo! Conectado como ${c.user.tag}`);
-    c.user.setActivity('📢 /hz · /anuncio · Hoshizora Maid', { type: ActivityType.Watching });
+    c.user.setActivity('📢 /hz · /anuncio · /instagram', { type: ActivityType.Watching });
     loadDrafts();
+    startInstagramWatcher(client);
 
     startScheduler(async (job) => {
       const guild = client.guilds.cache.get(job.guildId) || null;
@@ -536,8 +593,8 @@ function registerHandlers() {
     try {
       const { REST, Routes } = require('discord.js');
       const rest = new REST({ version: '10' }).setToken(config.token);
-      await rest.put(Routes.applicationCommands(config.clientId), { body: commands });
-      console.log('✅ Comandos registrados (/hz, /anuncio, /anuncios-programados y menús)!');
+        await rest.put(Routes.applicationCommands(config.clientId), { body: commands });
+        console.log('✅ Comandos registrados (/hz, /anuncio, /anuncios-programados, /instagram y menús)!');
     } catch (error) {
       console.error('Error comandos:', error.message);
     }
@@ -786,10 +843,232 @@ function registerHandlers() {
         }
       }
 
-      // 1.5 Type Change
+      // 1.4 Slash command /instagram
+      if (interaction.isChatInputCommand() && interaction.commandName === 'instagram') {
+        if (!canUseAnnouncements(interaction)) {
+          return interaction.reply({ content: '❌ No tienes permisos para gestionar Instagram.', flags: [MessageFlags.Ephemeral] });
+        }
+
+        const sub = interaction.options.getSubcommand();
+
+        if (sub === 'configurar') {
+          const canalOpt = interaction.options.getChannel('canal', true);
+          const cuentaOpt = interaction.options.getString('cuenta');
+          const mencionOpt = interaction.options.getString('mencion');
+          const rolOpt = interaction.options.getRole('rol');
+          const rssOpt = interaction.options.getString('rss_url');
+          const mensajeOpt = interaction.options.getString('mensaje');
+
+          const patch = {
+            enabled: true,
+            channelId: canalOpt.id
+          };
+          if (cuentaOpt !== null) patch.username = cuentaOpt;
+          if (rolOpt) {
+            patch.mention = `<@&${rolOpt.id}>`;
+          } else if (mencionOpt === 'everyone') {
+            patch.mention = '@everyone';
+          } else if (mencionOpt === 'here') {
+            patch.mention = '@here';
+          } else if (mencionOpt === 'none') {
+            patch.mention = null;
+          }
+          if (rssOpt !== null) {
+            const trimmedRss = rssOpt.trim();
+            if (trimmedRss && !isValidHttpUrl(trimmedRss)) {
+              return interaction.reply({
+                content: '❌ La URL del feed RSS debe empezar con `https://` o `http://`.',
+                flags: [MessageFlags.Ephemeral]
+              });
+            }
+            patch.rssUrl = trimmedRss;
+          }
+          if (mensajeOpt !== null) {
+            patch.header = mensajeOpt.trim();
+          }
+
+          const updated = updateInstagramConfig(patch);
+          const fuente = process.env.INSTAGRAM_ACCESS_TOKEN
+            ? '🔑 Graph API oficial'
+            : (isValidHttpUrl(updated.rssUrl) ? '📡 Feed RSS automático' : '🪝 Webhook (Make.com / IFTTT / Zapier)');
+
+          return interaction.reply({
+            content:
+              `✅ **Instagram configurado correctamente:**\n` +
+              `• **Canal:** <#${updated.channelId}>\n` +
+              `• **Cuenta:** ${updated.username ? `@${updated.username}` : 'Sin especificar'}\n` +
+              `• **Mención:** ${updated.mention || 'Sin mención'}\n` +
+              `• **Fuente:** ${fuente}\n\n` +
+              `Usa \`/instagram estado\` para ver tu URL privada del Webhook o \`/instagram probar\` para enviar una prueba.`,
+            flags: [MessageFlags.Ephemeral]
+          });
+        }
+
+        if (sub === 'estado') {
+          const st = getInstagramState();
+          const webhookUrl = getWebhookEndpointUrl(st);
+          const hasGraph = Boolean((process.env.INSTAGRAM_ACCESS_TOKEN || '').trim());
+          const hasRss = isValidHttpUrl(st.rssUrl);
+          const sourceLabel = hasGraph
+            ? '🔑 Instagram Graph API + Webhook'
+            : (hasRss ? `📡 Feed RSS (${st.pollMinutes} min) + Webhook` : '🪝 Webhook (Make.com / IFTTT / Zapier)');
+
+          const lastCheckText = st.lastCheckAt
+            ? `<t:${Math.floor(Date.parse(st.lastCheckAt) / 1000)}:R>`
+            : 'Aún no';
+          const lastPostText = st.lastPostUrl
+            ? `[Último post](${st.lastPostUrl})`
+            : 'Ninguno aún';
+
+          const statusEmbed = new EmbedBuilder()
+            .setColor('#E1306C')
+            .setTitle('📸 Integración Instagram → Discord')
+            .setDescription(
+              `**Webhook URL (para Make.com / IFTTT / Zapier):**\n` +
+              `\`\`\`\n${webhookUrl}\n\`\`\`\n` +
+              `**JSON de ejemplo (POST):**\n` +
+              `\`\`\`json\n{"url":"https://www.instagram.com/p/Ejemplo/","caption":"¡Nuevo post!","image_url":"https://..."}\n\`\`\``
+            )
+            .addFields(
+              { name: 'Estado', value: st.enabled ? '🟢 Activo' : '⏸️ Pausado', inline: true },
+              { name: 'Canal Destino', value: st.channelId ? `<#${st.channelId}>` : 'Sin canal', inline: true },
+              { name: 'Cuenta / Ping', value: `${st.username ? `@${st.username}` : '—'} · ${st.mention || 'Sin ping'}`, inline: true },
+              { name: 'Fuente Activa', value: sourceLabel, inline: true },
+              { name: 'Publicados', value: `${st.totalPublished || 0}`, inline: true },
+              { name: 'Última Revisión', value: `${lastCheckText} · ${lastPostText}`, inline: true }
+            )
+            .setFooter({ text: '✦ Usa /instagram probar para validar el envío al canal' })
+            .setTimestamp();
+
+          if (st.lastError) {
+            statusEmbed.addFields({ name: '⚠️ Último Error', value: String(st.lastError).slice(0, 1000), inline: false });
+          }
+
+          return interaction.reply({ embeds: [statusEmbed], flags: [MessageFlags.Ephemeral] });
+        }
+
+        if (sub === 'probar') {
+          await interaction.deferReply({ flags: [MessageFlags.Ephemeral] });
+          const st = getInstagramState();
+          const handle = st.username || 'gremioestelar';
+          const samplePost = {
+            id: `test_${Date.now()}`,
+            url: `https://www.instagram.com/${handle}/`,
+            caption:
+              '✨ **Publicación de prueba desde Instagram**\n' +
+              'Si ves este anuncio con su imagen y el botón de enlace abajo, tu canal está listo para recibir publicaciones automáticas.',
+            imageUrl: getBotIcon() || '',
+            username: handle,
+            mediaType: 'IMAGE',
+            publishedAt: new Date().toISOString()
+          };
+          const res = await publishInstagramPost(client, samplePost, { isTest: true, skipDedupe: true });
+          if (!res.ok) {
+            return interaction.editReply({ content: res.error });
+          }
+          return interaction.editReply({
+            content: `✅ ¡Anuncio de prueba de Instagram enviado a <#${res.channel.id}>! ([Ver mensaje](${res.sentMessage.url}))`
+          });
+        }
+
+        if (sub === 'comprobar') {
+          await interaction.deferReply({ flags: [MessageFlags.Ephemeral] });
+          const publishLatest = Boolean(interaction.options.getBoolean('publicar_ultimo'));
+          const res = await checkInstagramUpdates(client, { force: true, publishLatest });
+          if (res.reason === 'no_source') {
+            return interaction.editReply({
+              content:
+                'ℹ️ Ahora mismo estás en modo **Webhook directo** (Make.com / IFTTT / Zapier), que publica al instante cuando subes algo a Instagram.\n' +
+                'Si prefieres revisión automática por feed, agrega tu `rss_url` con `/instagram configurar`.'
+            });
+          }
+          if (!res.ok) {
+            return interaction.editReply({ content: `❌ Error al revisar Instagram: ${res.error || res.reason}` });
+          }
+          if (res.seeded && res.published === 0) {
+            return interaction.editReply({
+              content: `✅ Feed sincronizado (${res.fetched} posts detectados). Las **próximas** publicaciones nuevas se anunciarán solas. (Usa \`publicar_ultimo: True\` si quieres anunciar la más reciente ahora).`
+            });
+          }
+          return interaction.editReply({
+            content: res.published > 0
+              ? `✅ Se publicaron **${res.published}** anuncio(s) nuevos de Instagram.`
+              : `✅ Revisión completada (${res.fetched} posts revisados). No había publicaciones nuevas pendientes.`
+          });
+        }
+
+        if (sub === 'publicar') {
+          await interaction.deferReply({ flags: [MessageFlags.Ephemeral] });
+          const postUrl = interaction.options.getString('url', true).trim();
+          if (!isValidHttpUrl(postUrl)) {
+            return interaction.editReply({ content: '❌ El enlace debe empezar por `https://` (ej: `https://www.instagram.com/p/...`).' });
+          }
+          const st = getInstagramState();
+          const descripcion = (interaction.options.getString('descripcion') || '').replace(/\\n/g, '\n').trim();
+          const adjunto = interaction.options.getAttachment('adjunto');
+          const imagenOpt = interaction.options.getString('imagen');
+          const cuentaOpt = interaction.options.getString('cuenta');
+
+          const post = {
+            id: postUrl,
+            url: postUrl,
+            caption: descripcion,
+            imageUrl: adjunto?.url || (isValidHttpUrl(imagenOpt) ? imagenOpt.trim() : ''),
+            username: cuentaOpt || st.username,
+            mediaType: /\/reel\//i.test(postUrl) ? 'REEL' : 'IMAGE',
+            publishedAt: new Date().toISOString()
+          };
+
+          const res = await publishInstagramPost(client, post, { skipDedupe: true });
+          if (!res.ok) {
+            return interaction.editReply({ content: res.error });
+          }
+          return interaction.editReply({
+            content: `✅ ¡Publicación de Instagram anunciada en <#${res.channel.id}>! ([Ver mensaje](${res.sentMessage.url}))`
+          });
+        }
+
+        if (sub === 'activar' || sub === 'pausar') {
+          const enabled = sub === 'activar';
+          updateInstagramConfig({ enabled });
+          return interaction.reply({
+            content: enabled
+              ? '🟢 Anuncios automáticos de Instagram **activados**.'
+              : '⏸️ Anuncios automáticos de Instagram **pausados**.',
+            flags: [MessageFlags.Ephemeral]
+          });
+        }
+      }
+
+      // 1.5 Type Change (legacy compatibility)
       if (interaction.isStringSelectMenu() && interaction.customId === 'db_type') {
         const state = getUserState(interaction.user.id);
         state.type = interaction.values[0];
+        saveDrafts();
+        return interaction.update({
+          embeds: getDashboardEmbeds(state, state.lang),
+          components: buildDashboardComponents(state, state.lang, interaction.guild)
+        });
+      }
+
+      // 1.6 Unified Style + Color Change
+      if (interaction.isStringSelectMenu() && interaction.customId === 'db_style') {
+        const state = getUserState(interaction.user.id);
+        const val = interaction.values[0];
+
+        if (val === 'custom_hex') {
+          const modal = new ModalBuilder().setCustomId('db_modal_hex').setTitle('Color HEX Personalizado');
+          const input = new TextInputBuilder().setCustomId('hex').setLabel('Código de Color HEX').setPlaceholder('#8B5CF6 o #FF6B9D').setStyle(TextInputStyle.Short).setRequired(true).setMaxLength(7);
+          modal.addComponents(new ActionRowBuilder().addComponents(input));
+          return interaction.showModal(modal);
+        }
+
+        const preset = STYLE_PRESETS[val];
+        if (preset) {
+          state.type = preset.type;
+          state.color = preset.color;
+          state.themeName = preset.themeName;
+        }
         saveDrafts();
         return interaction.update({
           embeds: getDashboardEmbeds(state, state.lang),
@@ -821,32 +1100,23 @@ function registerHandlers() {
           if (!interaction.guild) {
             return interaction.reply({ content: '❌ Este comando debe ejecutarse en un servidor.', flags: [MessageFlags.Ephemeral] });
           }
-          await interaction.deferUpdate();
-          const allRoles = await interaction.guild.roles.fetch();
-          const validRoles = Array.from(allRoles.values())
-            .filter(r => r.name !== '@everyone')
-            .sort((a, b) => b.position - a.position);
 
-          const roleOptions = validRoles.slice(0, 24).map(r => ({
-            label: r.name.length > 100 ? r.name.substring(0, 97) + '...' : r.name,
-            description: `Mencionar al grupo @${r.name.substring(0, 80)}`,
-            value: r.id
-          }));
-
-          roleOptions.push({
-            label: '🔍 Buscar o escribir nombre de rol...',
-            description: 'Buscar un rol manualmente',
-            value: 'search_role'
-          });
-
-          const roleSelect = new StringSelectMenuBuilder()
+          const roleSelect = new RoleSelectMenuBuilder()
             .setCustomId('db_role_select')
-            .setPlaceholder('Selecciona el rol del servidor...')
-            .addOptions(roleOptions);
+            .setPlaceholder('🎭 Selecciona el rol que quieres mencionar...')
+            .setMinValues(1)
+            .setMaxValues(1);
 
-          return interaction.editReply({
+          const backRow = new ActionRowBuilder().addComponents(
+            new ButtonBuilder().setCustomId('db_btn_return').setLabel('🔙 Volver al Panel').setStyle(ButtonStyle.Secondary)
+          );
+
+          return interaction.update({
             embeds: getDashboardEmbeds(state, state.lang),
-            components: [new ActionRowBuilder().addComponents(roleSelect)]
+            components: [
+              new ActionRowBuilder().addComponents(roleSelect),
+              backRow
+            ]
           });
         }
 
@@ -857,8 +1127,8 @@ function registerHandlers() {
         });
       }
 
-      // Role Selection
-      if (interaction.isStringSelectMenu() && interaction.customId === 'db_role_select') {
+      // Role Selection (native RoleSelectMenu or legacy StringSelectMenu)
+      if ((interaction.isRoleSelectMenu() || interaction.isStringSelectMenu()) && interaction.customId === 'db_role_select') {
         const state = getUserState(interaction.user.id);
         const val = interaction.values[0];
 
@@ -1203,7 +1473,9 @@ function startBot() {
 
   client.on(Events.Error, error => console.error('Error cliente:', error.message));
 
-  keepAlive();
+  keepAlive({
+    onInstagramWebhook: (req, res) => handleInstagramWebhook(req, res, client)
+  });
   client.login(config.token);
 }
 
