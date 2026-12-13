@@ -42,11 +42,11 @@ function getDefaultInstagramState() {
 
   return {
     enabled: true,
-    channelId: process.env.INSTAGRAM_CHANNEL_ID || config.channels.announcements.hoshizora,
-    username: cleanUsername(process.env.INSTAGRAM_USERNAME || ''),
+    channelId: process.env.INSTAGRAM_CHANNEL_ID || config.instagram?.channelId || config.channels.announcements.hoshizora,
+    username: cleanUsername(process.env.INSTAGRAM_USERNAME || config.instagram?.username || 'hoshizoramaid'),
     mention,
     header: (process.env.INSTAGRAM_HEADER || DEFAULT_HEADER).trim() || DEFAULT_HEADER,
-    rssUrl: (process.env.INSTAGRAM_RSS_URL || '').trim(),
+    rssUrl: (process.env.INSTAGRAM_RSS_URL || config.instagram?.rssUrl || '').trim(),
     webhookSecret: (process.env.INSTAGRAM_WEBHOOK_SECRET || '').trim() || crypto.randomBytes(16).toString('hex'),
     pollMinutes: Math.max(2, Number(process.env.INSTAGRAM_POLL_MINUTES) || 5),
     seenIds: [],
@@ -85,15 +85,15 @@ function loadInstagramState(filePath = DATA_FILE) {
     merged.webhookSecret = process.env.INSTAGRAM_WEBHOOK_SECRET.trim();
   }
   if (!merged.channelId) {
-    merged.channelId = process.env.INSTAGRAM_CHANNEL_ID || config.channels.announcements.hoshizora;
+    merged.channelId = process.env.INSTAGRAM_CHANNEL_ID || config.instagram?.channelId || config.channels.announcements.hoshizora;
   }
-  if (!merged.username && process.env.INSTAGRAM_USERNAME) {
+  if (process.env.INSTAGRAM_USERNAME && process.env.INSTAGRAM_USERNAME.trim()) {
     merged.username = cleanUsername(process.env.INSTAGRAM_USERNAME);
   } else {
-    merged.username = cleanUsername(merged.username);
+    merged.username = cleanUsername(merged.username || config.instagram?.username || 'hoshizoramaid');
   }
-  if (!merged.rssUrl && process.env.INSTAGRAM_RSS_URL) {
-    merged.rssUrl = process.env.INSTAGRAM_RSS_URL.trim();
+  if (!merged.rssUrl && (process.env.INSTAGRAM_RSS_URL || config.instagram?.rssUrl)) {
+    merged.rssUrl = (process.env.INSTAGRAM_RSS_URL || config.instagram?.rssUrl || '').trim();
   }
   merged.pollMinutes = Math.max(2, Number(merged.pollMinutes) || 5);
 

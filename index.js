@@ -920,6 +920,10 @@ function registerHandlers() {
             ? `[Último post](${st.lastPostUrl})`
             : 'Ninguno aún';
 
+          const cuentaDisplay = st.username
+            ? `[@${st.username}](https://www.instagram.com/${st.username}/)`
+            : '—';
+
           const statusEmbed = new EmbedBuilder()
             .setColor('#E1306C')
             .setTitle('📸 Integración Instagram → Discord')
@@ -927,12 +931,12 @@ function registerHandlers() {
               `**Webhook URL (para Make.com / IFTTT / Zapier):**\n` +
               `\`\`\`\n${webhookUrl}\n\`\`\`\n` +
               `**JSON de ejemplo (POST):**\n` +
-              `\`\`\`json\n{"url":"https://www.instagram.com/p/Ejemplo/","caption":"¡Nuevo post!","image_url":"https://..."}\n\`\`\``
+              `\`\`\`json\n{"username":"${st.username || 'hoshizoramaid'}","url":"https://www.instagram.com/p/Ejemplo/","caption":"¡Nuevo post!","image_url":"https://..."}\n\`\`\``
             )
             .addFields(
               { name: 'Estado', value: st.enabled ? '🟢 Activo' : '⏸️ Pausado', inline: true },
               { name: 'Canal Destino', value: st.channelId ? `<#${st.channelId}>` : 'Sin canal', inline: true },
-              { name: 'Cuenta / Ping', value: `${st.username ? `@${st.username}` : '—'} · ${st.mention || 'Sin ping'}`, inline: true },
+              { name: 'Cuenta / Ping', value: `${cuentaDisplay} · ${st.mention || 'Sin ping'}`, inline: true },
               { name: 'Fuente Activa', value: sourceLabel, inline: true },
               { name: 'Publicados', value: `${st.totalPublished || 0}`, inline: true },
               { name: 'Última Revisión', value: `${lastCheckText} · ${lastPostText}`, inline: true }
@@ -950,7 +954,7 @@ function registerHandlers() {
         if (sub === 'probar') {
           await interaction.deferReply({ flags: [MessageFlags.Ephemeral] });
           const st = getInstagramState();
-          const handle = st.username || 'gremioestelar';
+          const handle = st.username || config.instagram?.username || 'hoshizoramaid';
           const samplePost = {
             id: `test_${Date.now()}`,
             url: `https://www.instagram.com/${handle}/`,

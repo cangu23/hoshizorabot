@@ -23,12 +23,14 @@ const {
 const scheduler = require('../utils/scheduler');
 const { commands } = require('../deploy-commands');
 const {
+  getDefaultInstagramState,
   loadInstagramState,
   parseInstagramFeedXml,
   normalizeWebhookPost,
   buildInstagramAnnouncement,
   handleInstagramWebhook
 } = require('../modules/instagramWatcher');
+const config = require('../config');
 const { EventEmitter } = require('events');
 
 test('Discord modals never exceed 5 ActionRows', () => {
@@ -351,4 +353,10 @@ test('Instagram webhook handler authenticates secret, publishes, and deduplicate
   } finally {
     if (fs.existsSync(tmpFile)) fs.unlinkSync(tmpFile);
   }
+});
+
+test('Instagram defaults target @hoshizoramaid and Hoshizora channel', () => {
+  const def = getDefaultInstagramState();
+  assert.equal(def.username, 'hoshizoramaid');
+  assert.equal(def.channelId, config.channels.announcements.hoshizora);
 });
