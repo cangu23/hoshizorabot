@@ -52,6 +52,18 @@ function listScheduled(guildId = null) {
   return list.sort((a, b) => a.runAtMs - b.runAtMs);
 }
 
+function getScheduled(id, guildId = null) {
+  return scheduledJobs.find(j => j.id === id && (!guildId || j.guildId === guildId)) || null;
+}
+
+function rescheduleJob(id, newRunAtMs, guildId = null, filePath = SCHEDULE_FILE) {
+  const job = scheduledJobs.find(j => j.id === id && (!guildId || j.guildId === guildId));
+  if (!job) return null;
+  job.runAtMs = newRunAtMs;
+  saveScheduled(filePath);
+  return job;
+}
+
 function removeScheduled(id, guildId = null, filePath = SCHEDULE_FILE) {
   const idx = scheduledJobs.findIndex(j => j.id === id && (!guildId || j.guildId === guildId));
   if (idx === -1) return null;
@@ -105,6 +117,8 @@ module.exports = {
   saveScheduled,
   addScheduled,
   listScheduled,
+  getScheduled,
+  rescheduleJob,
   removeScheduled,
   processDueJobs,
   startScheduler

@@ -17,7 +17,7 @@ const {
   updateGuildSettings,
   resetGuildSettings
 } = require('../utils/settings');
-const { DEFAULT_TZ_OFFSET_HOURS } = require('../utils/formatting');
+const { DEFAULT_TZ_OFFSET_HOURS, parseReactionsInput } = require('../utils/formatting');
 
 const DEFAULT_STYLE_KEY = 'promo';
 
@@ -59,6 +59,8 @@ function buildConfigView(settings, stylePresets = {}) {
       { name: '🛡️ Roles con acceso', value: staff.slice(0, 1024), inline: false },
       { name: '🔔 Mención por defecto', value: settings.defaultMention || '❌ Sin mención', inline: true },
       { name: '🎨 Estilo por defecto', value: styleLabel, inline: true },
+      { name: '📣 Auto-publicar (Anuncios)', value: settings.autoCrosspost !== false ? '🟢 Activado' : '🔴 Desactivado', inline: true },
+      { name: '✨ Reacciones por defecto', value: settings.defaultReactions?.length ? settings.defaultReactions.join(' ') : 'Ninguna', inline: true },
       { name: '✍️ Footer por defecto', value: (settings.footerText || `${config.bot.footerText}${fallback}`).slice(0, 1024), inline: false },
       { name: '🧩 Funciones', value: features, inline: false }
     )
@@ -192,6 +194,16 @@ async function handleConfigInteraction(interaction, { stylePresets = {} } = {}) 
 
     const tz = interaction.options.getInteger('zona_horaria');
     if (tz !== null) patch.tzOffset = tz;
+
+    const reacciones = interaction.options.getString('reacciones');
+    if (reacciones !== null) {
+      patch.defaultReactions = parseReactionsInput(reacciones);
+    }
+
+    const autoPublicar = interaction.options.getBoolean('auto_publicar');
+    if (autoPublicar !== null) {
+      patch.autoCrosspost = autoPublicar;
+    }
 
     if (Object.keys(patch).length === 0) {
       await interaction.reply({ content: 'ℹ️ No cambiaste nada. Elige al menos una opción.', ...ephemeral });

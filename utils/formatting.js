@@ -192,39 +192,114 @@ function autoFormatMarkdown(text) {
   return formatted;
 }
 
+function truncateText(str, maxLen) {
+  const s = String(str ?? '');
+  if (!Number.isFinite(maxLen) || maxLen <= 0) return '';
+  if (s.length <= maxLen) return s;
+  if (maxLen === 1) return '…';
+  return s.slice(0, maxLen - 1) + '…';
+}
+
+function isDiscordCdnUrl(value) {
+  if (!isValidHttpUrl(value)) return false;
+  try {
+    const host = new URL(value.trim()).hostname.toLowerCase();
+    return host === 'cdn.discordapp.com' || host === 'media.discordapp.net';
+  } catch {
+    return false;
+  }
+}
+
+function extractAttachmentFilename(url, fallback = 'anuncio.png') {
+  if (!url || typeof url !== 'string') return fallback;
+  try {
+    const pathname = new URL(url.trim()).pathname;
+    const rawBase = decodeURIComponent(pathname.split('/').pop() || '');
+    if (!/\.(png|jpe?g|gif|webp|avif)$/i.test(rawBase)) return fallback;
+    const sanitized = rawBase.replace(/[^a-zA-Z0-9._-]/g, '_');
+    return sanitized || fallback;
+  } catch {
+    return fallback;
+  }
+}
+
+function parseReactionsInput(raw, max = 5) {
+  if (!raw || !String(raw).trim()) return [];
+  const str = String(raw).trim();
+  if (/^(ninguna|ninguno|none|-)$/i.test(str)) return [];
+  const tokens = str
+    .split(/[\s,]+/)
+    .map(t => t.trim())
+    .filter(Boolean)
+    .filter(t => /^<a?:\w+:\d{15,25}>$/.test(t) || /[^\x00-\x7F]/.test(t));
+  return [...new Set(tokens)].slice(0, max);
+}
+
 /**
- * Parses either "https://..." or "Button Label | https://..." from the compact fields/URL modal input.
+ * Parses up to `max` link buttons from "Label | https://... ; Label2 | https://..."
+ * or newline-separated lines. A single bare URL preserves legacy embed-title URL behavior.
+ */
+function parseButtonsInput(raw, max = 3) {
+  if (!raw || !String(raw).trim()) {
+    return { url: null, buttonText: null, buttonUrl: null, buttons: [] };
+  }
+  const entries = String(raw)
+    .split(/[;\r\n]+/)
+    .map(e => e.trim())
+    .filter(Boolean);
+
+  if (entries.length === 0) {
+    return { url: null, buttonText: null, buttonUrl: null, buttons: [] };
+  }
+
+  if (entries.length === 1 && !entries[0].includes('|')) {
+    if (isValidHttpUrl(entries[0])) {
+      return { url: entries[0], buttonText: null, buttonUrl: null, buttons: [] };
+    }
+    return { url: null, buttonText: null, buttonUrl: null, buttons: [] };
+  }
+
+  const buttons = [];
+  for (const entry of entries) {
+    if (buttons.length >= max) break;
+    const pipeIdx = entry.indexOf('|');
+    if (pipeIdx !== -1) {
+      const label = entry.slice(0, pipeIdx).trim().slice(0, 80);
+      const link = entry.slice(pipeIdx + 1).trim();
+      if (isValidHttpUrl(link)) {
+        buttons.push({ label: label || '🔗 Ver enlace', url: link });
+      }
+    } else if (isValidHttpUrl(entry)) {
+      buttons.push({ label: '🔗 Ver enlace', url: entry });
+    }
+  }
+
+  return {
+    url: buttons[0]?.url || null,
+    buttonText: buttons[0]?.label || null,
+    buttonUrl: buttons[0]?.url || null,
+    buttons
+  };
+}
+
+/**
+ * Parses either "https://..." or "Button Label | https://..." (supports multiple via parseButtonsInput).
  */
 function parseUrlOrButton(raw) {
-  if (!raw || !String(raw).trim()) {
-    return { url: null, buttonText: null, buttonUrl: null };
-  }
-  const str = String(raw).trim();
-  const pipeIdx = str.indexOf('|');
-  if (pipeIdx !== -1) {
-    const label = str.slice(0, pipeIdx).trim().slice(0, 80);
-    const link = str.slice(pipeIdx + 1).trim();
-    if (isValidHttpUrl(link)) {
-      return {
-        url: link,
-        buttonText: label || '🔗 Ver enlace',
-        buttonUrl: link
-      };
-    }
-    return { url: null, buttonText: null, buttonUrl: null };
-  }
-  if (isValidHttpUrl(str)) {
-    return { url: str, buttonText: null, buttonUrl: null };
-  }
-  return { url: null, buttonText: null, buttonUrl: null };
+  return parseButtonsInput(raw);
 }
 
 module.exports = {
   DEFAULT_TZ_OFFSET_HOURS,
   isValidHttpUrl,
+  isDiscordCdnUrl,
+  extractAttachmentFilename,
+  truncateText,
   wallClockToUtcMs,
   parseToDiscordTimestamp,
   parseScheduleTime,
   autoFormatMarkdown,
+  parseReactionsInput,
+  parseButtonsInput,
   parseUrlOrButton
 };

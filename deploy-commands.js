@@ -13,7 +13,15 @@ const commands = [
     name: 'hz',
     type: ApplicationCommandType.ChatInput,
     dm_permission: false,
-    description: 'Abre el panel interactivo de anuncios de Hoshizora Maid'
+    description: 'Abre el panel interactivo de anuncios de Hoshizora Maid',
+    options: [
+      {
+        name: 'adjunto',
+        description: 'Sube una imagen desde tu PC o celular para cargarla directo al panel',
+        type: ApplicationCommandOptionType.Attachment,
+        required: false
+      }
+    ]
   },
   {
     name: 'anuncio',
@@ -126,6 +134,36 @@ const commands = [
         description: 'Programa el envío (ej: 15m, 2h, 20:30 o DD/MM/YYYY HH:MM)',
         type: ApplicationCommandOptionType.String,
         required: false
+      },
+      {
+        name: 'boton2_texto',
+        description: 'Texto de un segundo botón de enlace (requiere boton2_url)',
+        type: ApplicationCommandOptionType.String,
+        required: false
+      },
+      {
+        name: 'boton2_url',
+        description: 'URL del segundo botón (https://...)',
+        type: ApplicationCommandOptionType.String,
+        required: false
+      },
+      {
+        name: 'asistencia',
+        description: 'Añade botones interactivos de asistencia (Asistiré / Tal vez / No puedo)',
+        type: ApplicationCommandOptionType.Boolean,
+        required: false
+      },
+      {
+        name: 'reacciones',
+        description: 'Emojis para reaccionar automáticamente (ej: ✨ 💖 🎉)',
+        type: ApplicationCommandOptionType.String,
+        required: false
+      },
+      {
+        name: 'hilo',
+        description: 'Crea un hilo de comentarios debajo del anuncio con este nombre',
+        type: ApplicationCommandOptionType.String,
+        required: false
       }
     ]
   },
@@ -143,6 +181,38 @@ const commands = [
       {
         name: 'cancelar',
         description: 'Cancela un anuncio programado por su ID',
+        type: ApplicationCommandOptionType.Subcommand,
+        options: [
+          {
+            name: 'id',
+            description: 'ID del anuncio programado (ej: sch_...)',
+            type: ApplicationCommandOptionType.String,
+            required: true
+          }
+        ]
+      },
+      {
+        name: 'reprogramar',
+        description: 'Cambia la fecha/hora de un anuncio programado',
+        type: ApplicationCommandOptionType.Subcommand,
+        options: [
+          {
+            name: 'id',
+            description: 'ID del anuncio programado (ej: sch_...)',
+            type: ApplicationCommandOptionType.String,
+            required: true
+          },
+          {
+            name: 'cuando',
+            description: 'Nueva hora/fecha (ej: 30m, 2h, 21:00 o DD/MM/YYYY HH:MM)',
+            type: ApplicationCommandOptionType.String,
+            required: true
+          }
+        ]
+      },
+      {
+        name: 'publicar-ahora',
+        description: 'Publica de inmediato un anuncio programado y lo quita de la cola',
         type: ApplicationCommandOptionType.Subcommand,
         options: [
           {
@@ -262,6 +332,18 @@ const commands = [
             required: false,
             min_value: -12,
             max_value: 14
+          },
+          {
+            name: 'reacciones',
+            description: 'Emojis automáticos por defecto (ej: ✨ 💖 — escribe "ninguna" para quitar)',
+            type: ApplicationCommandOptionType.String,
+            required: false
+          },
+          {
+            name: 'auto_publicar',
+            description: 'Publicar automáticamente (crosspost) en canales de anuncios',
+            type: ApplicationCommandOptionType.Boolean,
+            required: false
           }
         ]
       },
@@ -300,6 +382,89 @@ const commands = [
             name: 'confirmar',
             description: 'Debe ser True para confirmar',
             type: ApplicationCommandOptionType.Boolean,
+            required: true
+          }
+        ]
+      }
+    ]
+  },
+  {
+    name: 'plantillas',
+    type: ApplicationCommandType.ChatInput,
+    dm_permission: false,
+    description: 'Gestiona plantillas personalizadas de anuncios para este servidor',
+    options: [
+      {
+        name: 'ver',
+        description: 'Lista tus plantillas personalizadas y las incluidas de fábrica',
+        type: ApplicationCommandOptionType.Subcommand
+      },
+      {
+        name: 'guardar',
+        description: 'Guarda una plantilla (con titulo/mensaje o copiando tu borrador actual de /hz)',
+        type: ApplicationCommandOptionType.Subcommand,
+        options: [
+          {
+            name: 'nombre',
+            description: 'Nombre corto de la plantilla (ej: Apertura Viernes)',
+            type: ApplicationCommandOptionType.String,
+            required: true
+          },
+          {
+            name: 'titulo',
+            description: 'Título (opcional si ya tienes un borrador en /hz)',
+            type: ApplicationCommandOptionType.String,
+            required: false
+          },
+          {
+            name: 'mensaje',
+            description: 'Contenido (opcional si ya tienes un borrador en /hz; usa \\n para saltos)',
+            type: ApplicationCommandOptionType.String,
+            required: false
+          },
+          {
+            name: 'estilo',
+            description: 'Estilo y color de la plantilla',
+            type: ApplicationCommandOptionType.String,
+            required: false,
+            choices: [
+              { name: '🌸 Hoshizora Maid (Rosa)', value: 'maid' },
+              { name: '✦ Promocional Estelar (Violeta)', value: 'promo' },
+              { name: '🎪 Evento del Gremio (Oro)', value: 'event' },
+              { name: '📋 Noticias / Aviso (Cian)', value: 'news' },
+              { name: '🔴 Alerta / Urgente (Rojo)', value: 'alert' },
+              { name: '🟢 Novedad / Logro (Esmeralda)', value: 'green' }
+            ]
+          },
+          {
+            name: 'footer',
+            description: 'Texto al pie de la plantilla (opcional)',
+            type: ApplicationCommandOptionType.String,
+            required: false
+          },
+          {
+            name: 'reacciones',
+            description: 'Emojis automáticos (ej: ✨ 💖 🎉)',
+            type: ApplicationCommandOptionType.String,
+            required: false
+          },
+          {
+            name: 'asistencia',
+            description: 'Activar botones de asistencia (RSVP) por defecto',
+            type: ApplicationCommandOptionType.Boolean,
+            required: false
+          }
+        ]
+      },
+      {
+        name: 'eliminar',
+        description: 'Elimina una plantilla personalizada por su nombre o identificador',
+        type: ApplicationCommandOptionType.Subcommand,
+        options: [
+          {
+            name: 'nombre',
+            description: 'Nombre o slug de la plantilla a eliminar',
+            type: ApplicationCommandOptionType.String,
             required: true
           }
         ]

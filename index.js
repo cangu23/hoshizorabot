@@ -24,15 +24,21 @@ const { commands } = require('./deploy-commands');
 const embedBuilder = require('./utils/embedBuilder');
 const {
   isValidHttpUrl,
+  isDiscordCdnUrl,
+  extractAttachmentFilename,
   parseToDiscordTimestamp,
   parseScheduleTime,
   autoFormatMarkdown,
+  parseReactionsInput,
+  parseButtonsInput,
   parseUrlOrButton,
   DEFAULT_TZ_OFFSET_HOURS
 } = require('./utils/formatting');
 const {
   addScheduled,
   listScheduled,
+  getScheduled,
+  rescheduleJob,
   removeScheduled,
   startScheduler
 } = require('./utils/scheduler');
@@ -40,6 +46,10 @@ const keepAlive = require('./keepAlive');
 const { registerAgentWorker } = require('./modules/agentWorker');
 const { getGuildSettings, isFeatureEnabled, FEATURES } = require('./utils/settings');
 const { handleConfigInteraction, DEFAULT_STYLE_KEY } = require('./modules/configCommand');
+const { listGuildTemplates, getGuildTemplate, saveGuildTemplate } = require('./utils/templates');
+const { handleTemplatesInteraction } = require('./modules/templatesCommand');
+const { registerRsvp } = require('./utils/rsvp');
+const { buildRsvpRow, handleRsvpInteraction, isRsvpRow } = require('./modules/rsvpHandler');
 
 const STYLE_PRESETS = {
   maid: {
@@ -152,7 +162,11 @@ function getDefaultState(guildId = null) {
     url: null,
     buttonText: null,
     buttonUrl: null,
+    buttons: [],
     fields: [],
+    reactions: [...(gs.defaultReactions || [])],
+    rsvpEnabled: false,
+    threadName: null,
     templateName: 'Ninguna'
   };
 }
@@ -166,7 +180,11 @@ function resetDraftContent(state) {
   state.footer = null;
   state.buttonText = null;
   state.buttonUrl = null;
+  state.buttons = [];
   state.fields = [];
+  state.reactions = [...(getGuildSettings(state.guildId).defaultReactions || [])];
+  state.rsvpEnabled = false;
+  state.threadName = null;
   state.templateName = 'Ninguna';
 }
 
@@ -310,20 +328,84 @@ async function publishAnnouncementToChannel(guild, channelId, state, lang = 'es'
     }
   }
 
+  const targetGuildId = targetGuild?.id || state.guildId;
+  const useAttachmentReupload = isDiscordCdnUrl(state.image);
+  const attachmentName = useAttachmentReupload ? extractAttachmentFilename(state.image) : null;
+  const embedState = useAttachmentReupload
+    ? { ...state, image: `attachment://${attachmentName}` }
+    : state;
+
+  const components = [];
+  const linkRow = embedBuilder.buildLinkButtonRow(state);
+  if (linkRow) components.push(linkRow);
+  if (state.rsvpEnabled) components.push(buildRsvpRow());
+
   const sendOptions = {
-    embeds: [buildEmbed(state, lang)],
+    embeds: [buildEmbed(embedState, lang)],
     allowedMentions: { parse: ['everyone', 'roles', 'users'] }
   };
   if (state.mention) {
     sendOptions.content = state.mention;
   }
-  const linkRow = embedBuilder.buildLinkButtonRow(state);
-  if (linkRow) {
-    sendOptions.components = [linkRow];
+  if (components.length > 0) {
+    sendOptions.components = components;
+  }
+  if (useAttachmentReupload) {
+    sendOptions.files = [{ attachment: state.image.trim(), name: attachmentName }];
   }
 
   try {
-    const sentMessage = await channel.send(sendOptions);
+    let sentMessage;
+    try {
+      sentMessage = await channel.send(sendOptions);
+    } catch (sendErr) {
+      if (useAttachmentReupload) {
+        const fallbackOptions = {
+          ...sendOptions,
+          embeds: [buildEmbed(state, lang)]
+        };
+        delete fallbackOptions.files;
+        sentMessage = await channel.send(fallbackOptions);
+      } else {
+        throw sendErr;
+      }
+    }
+
+    if (state.rsvpEnabled) {
+      registerRsvp(sentMessage.id, {
+        guildId: targetGuildId,
+        channelId: channel.id,
+        title: state.title
+      });
+    }
+
+    if (Array.isArray(state.reactions) && state.reactions.length > 0 && typeof sentMessage.react === 'function') {
+      for (const emoji of state.reactions.slice(0, 5)) {
+        try {
+          await sentMessage.react(emoji);
+        } catch (_) {}
+      }
+    }
+
+    if (
+      channel.type === ChannelType.GuildAnnouncement &&
+      getGuildSettings(targetGuildId).autoCrosspost !== false &&
+      typeof sentMessage.crosspost === 'function'
+    ) {
+      try {
+        await sentMessage.crosspost();
+      } catch (_) {}
+    }
+
+    if (state.threadName && typeof sentMessage.startThread === 'function') {
+      try {
+        await sentMessage.startThread({
+          name: String(state.threadName).trim().slice(0, 100),
+          autoArchiveDuration: 1440
+        });
+      } catch (_) {}
+    }
+
     return { ok: true, channel, sentMessage };
   } catch (err) {
     return {
@@ -392,9 +474,13 @@ function buildDashboardComponents(state, lang = 'es', guild = null) {
     .setPlaceholder('🎨 3. Estilo y Color del Anuncio...')
     .addOptions(styleOptions);
 
+  const sendLabel = state.mention === '@everyone'
+    ? '📤 Publicar (@everyone)'
+    : (state.mention === '@here' ? '📤 Publicar (@here)' : '📤 Publicar');
+
   const buttonsRow = new ActionRowBuilder().addComponents(
     new ButtonBuilder().setCustomId('db_btn_redact').setLabel('📝 Escribir').setStyle(ButtonStyle.Primary),
-    new ButtonBuilder().setCustomId('db_btn_send').setLabel('📤 Publicar').setStyle(ButtonStyle.Success),
+    new ButtonBuilder().setCustomId('db_btn_send').setLabel(sendLabel).setStyle(ButtonStyle.Success),
     new ButtonBuilder().setCustomId('db_btn_schedule').setLabel('⏰ Programar').setStyle(ButtonStyle.Secondary)
       .setDisabled(Boolean(guild) && !isFeatureEnabled(guild.id, 'scheduling')),
     new ButtonBuilder().setCustomId('db_btn_format').setLabel('✨ Más Opciones').setStyle(ButtonStyle.Secondary),
@@ -474,16 +560,24 @@ function buildContentModal(state) {
   return modal;
 }
 
+function formatButtonsField(state) {
+  if (Array.isArray(state.buttons) && state.buttons.length > 0) {
+    return state.buttons.map(b => `${b.label} | ${b.url}`).join(' ; ');
+  }
+  if (state.buttonText && state.buttonUrl) {
+    return `${state.buttonText} | ${state.buttonUrl}`;
+  }
+  return state.url || '';
+}
+
 function buildFieldsModal(state) {
-  const modal = new ModalBuilder().setCustomId('db_modal_fields').setTitle('Campos Extra y Botón');
+  const modal = new ModalBuilder().setCustomId('db_modal_fields').setTitle('Campos Extra y Botones');
 
   const f1_name = state.fields?.[0] ? String(state.fields[0].name).slice(0, 256) : '';
   const f1_val = state.fields?.[0] ? String(state.fields[0].value).slice(0, 1024) : '';
   const f2_name = state.fields?.[1] ? String(state.fields[1].name).slice(0, 256) : '';
   const f2_val = state.fields?.[1] ? String(state.fields[1].value).slice(0, 1024) : '';
-  const existingBtn = state.buttonText && state.buttonUrl
-    ? `${state.buttonText} | ${state.buttonUrl}`
-    : (state.url || '');
+  const existingBtn = formatButtonsField(state);
 
   const f1t = new TextInputBuilder().setCustomId('f1_t').setLabel('Campo 1 - Nombre (ej: 📅 Fecha & Hora)').setStyle(TextInputStyle.Short).setRequired(false).setMaxLength(256);
   if (f1_name) f1t.setValue(f1_name);
@@ -499,9 +593,9 @@ function buildFieldsModal(state) {
 
   const btnInput = new TextInputBuilder()
     .setCustomId('btn')
-    .setLabel('Enlace o Botón (Texto | https://...)')
-    .setPlaceholder('https://... o "☕ Ir al Evento | https://..."')
-    .setStyle(TextInputStyle.Short)
+    .setLabel('Botones (Texto | https://... ; hasta 3)')
+    .setPlaceholder('☕ Ir | https://... ; 📜 Reglas | https://...')
+    .setStyle(TextInputStyle.Paragraph)
     .setRequired(false);
   if (existingBtn) btnInput.setValue(String(existingBtn).slice(0, 4000));
 
@@ -570,32 +664,158 @@ function buildEditMessageModal(channelId, messageId, existingEmbed) {
   return modal;
 }
 
-function buildToolsView(state) {
+function extractLinkButtonsFromMessage(msg) {
+  const buttons = [];
+  for (const row of msg?.components || []) {
+    for (const c of row?.components || []) {
+      const url = c?.url || c?.data?.url;
+      const label = c?.label || c?.data?.label;
+      if (url && isValidHttpUrl(url)) {
+        buttons.push({ label: String(label || '🔗 Ver enlace').slice(0, 80), url });
+      }
+    }
+  }
+  return buttons.slice(0, 5);
+}
+
+function buildEditFieldsModal(channelId, messageId, existingEmbed, existingLinkButtons = []) {
+  const modal = new ModalBuilder()
+    .setCustomId(`edit_modal_fields:${channelId}:${messageId}`)
+    .setTitle('Editar Campos y Botones');
+
+  const f1 = existingEmbed?.fields?.[0];
+  const f2 = existingEmbed?.fields?.[1];
+  const existingBtn = existingLinkButtons.length > 0
+    ? existingLinkButtons.map(b => `${b.label} | ${b.url}`).join(' ; ')
+    : (existingEmbed?.url || '');
+
+  const f1t = new TextInputBuilder().setCustomId('f1_t').setLabel('Campo 1 - Nombre').setStyle(TextInputStyle.Short).setRequired(false).setMaxLength(256);
+  if (f1?.name) f1t.setValue(String(f1.name).slice(0, 256));
+
+  const f1v = new TextInputBuilder().setCustomId('f1_v').setLabel('Campo 1 - Valor').setStyle(TextInputStyle.Short).setRequired(false).setMaxLength(1024);
+  if (f1?.value) f1v.setValue(String(f1.value).slice(0, 1024));
+
+  const f2t = new TextInputBuilder().setCustomId('f2_t').setLabel('Campo 2 - Nombre').setStyle(TextInputStyle.Short).setRequired(false).setMaxLength(256);
+  if (f2?.name) f2t.setValue(String(f2.name).slice(0, 256));
+
+  const f2v = new TextInputBuilder().setCustomId('f2_v').setLabel('Campo 2 - Valor').setStyle(TextInputStyle.Short).setRequired(false).setMaxLength(1024);
+  if (f2?.value) f2v.setValue(String(f2.value).slice(0, 1024));
+
+  const btnInput = new TextInputBuilder()
+    .setCustomId('btn')
+    .setLabel('Botones (Texto | https://... ; hasta 3)')
+    .setPlaceholder('Deja vacío para quitar botones de enlace')
+    .setStyle(TextInputStyle.Paragraph)
+    .setRequired(false);
+  if (existingBtn) btnInput.setValue(String(existingBtn).slice(0, 4000));
+
+  modal.addComponents(
+    new ActionRowBuilder().addComponents(f1t),
+    new ActionRowBuilder().addComponents(f1v),
+    new ActionRowBuilder().addComponents(f2t),
+    new ActionRowBuilder().addComponents(f2v),
+    new ActionRowBuilder().addComponents(btnInput)
+  );
+  return modal;
+}
+
+function buildEditPanelView(msg) {
+  const existingEmbed = msg.embeds?.[0];
+  const color = existingEmbed?.color ?? config.colors.stellar;
+  const infoEmbed = new EmbedBuilder()
+    .setColor(color)
+    .setTitle('✏️ Editar Anuncio Publicado')
+    .setDescription(
+      `Editando: **${String(existingEmbed?.title || 'Sin título').slice(0, 120)}**\n` +
+      (msg.url ? `🔗 [Ir al mensaje](${msg.url})\n\n` : '\n') +
+      'Todos los cambios se aplican **sin volver a hacer ping** y conservando los botones de asistencia (RSVP) si existen.'
+    )
+    .setFooter({ text: '✦ Elige un color abajo o pulsa una herramienta de edición' });
+
+  const styleOptions = Object.entries(STYLE_PRESETS).map(([key, preset]) => ({
+    label: preset.label,
+    description: preset.description,
+    value: key
+  }));
+  styleOptions.push({
+    label: '🎨 Color HEX Personalizado',
+    description: 'Cambiar solo el color con un código #RRGGBB',
+    value: 'custom_hex'
+  });
+
+  const styleRow = new ActionRowBuilder().addComponents(
+    new StringSelectMenuBuilder()
+      .setCustomId(`edit_style:${msg.channelId}:${msg.id}`)
+      .setPlaceholder('🎨 Cambiar Estilo / Color del Borde...')
+      .addOptions(styleOptions)
+  );
+
+  const btnRow = new ActionRowBuilder().addComponents(
+    new ButtonBuilder().setCustomId(`edit_btn_text:${msg.channelId}:${msg.id}`).setLabel('📝 Texto e Imágenes').setStyle(ButtonStyle.Primary),
+    new ButtonBuilder().setCustomId(`edit_btn_fields:${msg.channelId}:${msg.id}`).setLabel('📌 Campos y Botones').setStyle(ButtonStyle.Secondary),
+    new ButtonBuilder().setCustomId(`edit_btn_clone:${msg.channelId}:${msg.id}`).setLabel('📋 Clonar en /hz').setStyle(ButtonStyle.Success)
+  );
+
+  return { embeds: [infoEmbed], components: [styleRow, btnRow] };
+}
+
+function buildToolsView(state, guildId = null) {
+  const rsvpState = state.rsvpEnabled ? '🟢 Activado' : '⚪ Desactivado';
+  const reactionsText = state.reactions?.length ? state.reactions.join(' ') : 'Ninguna';
+  const threadText = state.threadName || 'Ninguno';
+
   const formatEmbed = new EmbedBuilder()
     .setColor(state.color || config.colors.stellar)
-    .setTitle('✨ Más Opciones: Plantillas, Botón y Formato')
+    .setTitle('✨ Más Opciones: Plantillas, Botones y Extras')
     .setDescription(
-      'Carga una plantilla lista para **Hoshizora Maid / Gremio**, añade campos o un botón con enlace, o formatea negritas automáticamente.\n\n' +
-      '**Atajos de Markdown en Discord:**\n' +
-      '• `**negrita**` · `*cursiva*` · `__subrayado__`\n' +
-      '• `# Título` · `> Cita destacada` · `[Texto](https://url)`'
+      'Carga una plantilla (propia o incluida), añade campos/botones, activa **asistencia (RSVP)**, reacciones automáticas o un hilo de comentarios.\n\n' +
+      '**Extras actuales del borrador:**\n' +
+      `• 🎟️ Asistencia (RSVP): **${rsvpState}**\n` +
+      `• ✨ Reacciones: **${reactionsText}**\n` +
+      `• 🧵 Hilo automático: **${threadText}**\n\n` +
+      '**Atajos de Markdown:** `**negrita**` · `*cursiva*` · `__subrayado__` · `> cita` · `[Texto](https://url)`'
     )
-    .setFooter({ text: '✦ Selecciona una plantilla o herramienta abajo' });
+    .setFooter({ text: '✦ Puedes guardar este borrador como plantilla con 💾 Guardar Plantilla' });
+
+  const customTemplates = listGuildTemplates(guildId || state.guildId);
+  const templateOptions = [];
+  for (const t of customTemplates) {
+    if (templateOptions.length >= 19) break;
+    templateOptions.push({
+      label: `⭐ ${t.name}`.slice(0, 100),
+      description: String(t.title || 'Plantilla personalizada').slice(0, 100),
+      value: `custom:${t.slug}`
+    });
+  }
+  const builtins = [
+    { label: '☕ Apertura Hoshizora Maid', description: 'Anuncio de apertura del Maid Café', value: 'maid_open' },
+    { label: '🎬 Directo / Colab', description: 'Aviso de transmisión especial del Gremio', value: 'stream' },
+    { label: '🎪 Evento del Gremio', description: 'Torneo, actividad o reunión comunitaria', value: 'event' },
+    { label: '📋 Comunicado de Staff', description: 'Aviso o actualización oficial', value: 'staff' },
+    { label: '🎁 Gran Sorteo', description: 'Sorteo con premios y fecha de cierre', value: 'giveaway' },
+    { label: '🛠️ Mantenimiento', description: 'Aviso técnico de mantenimiento', value: 'maintenance' }
+  ];
+  for (const b of builtins) {
+    if (templateOptions.length >= 25) break;
+    templateOptions.push(b);
+  }
 
   const templateSelect = new StringSelectMenuBuilder()
     .setCustomId('db_template')
-    .setPlaceholder('📑 Cargar una Plantilla Prearmada...')
-    .addOptions([
-      { label: '☕ Apertura Hoshizora Maid', description: 'Anuncio de apertura del Maid Café', value: 'maid_open' },
-      { label: '🎬 Directo / Colab', description: 'Aviso de transmisión especial del Gremio', value: 'stream' },
-      { label: '🎪 Evento del Gremio', description: 'Torneo, actividad o reunión comunitaria', value: 'event' },
-      { label: '📋 Comunicado de Staff', description: 'Aviso o actualización oficial', value: 'staff' },
-      { label: '🎁 Gran Sorteo', description: 'Sorteo con premios y fecha de cierre', value: 'giveaway' },
-      { label: '🛠️ Mantenimiento', description: 'Aviso técnico de mantenimiento', value: 'maintenance' }
-    ]);
+    .setPlaceholder('📑 Cargar una Plantilla...')
+    .addOptions(templateOptions);
 
-  const actionRow = new ActionRowBuilder().addComponents(
-    new ButtonBuilder().setCustomId('db_btn_fields').setLabel('📌 Campos / Botón').setStyle(ButtonStyle.Primary),
+  const row1 = new ActionRowBuilder().addComponents(
+    new ButtonBuilder().setCustomId('db_btn_fields').setLabel('📌 Campos / Botones').setStyle(ButtonStyle.Primary),
+    new ButtonBuilder()
+      .setCustomId('db_btn_rsvp')
+      .setLabel(state.rsvpEnabled ? '🎟️ Asistencia: ON' : '🎟️ Asistencia: OFF')
+      .setStyle(state.rsvpEnabled ? ButtonStyle.Success : ButtonStyle.Secondary),
+    new ButtonBuilder().setCustomId('db_btn_extras').setLabel('✨ Reacciones / Hilo').setStyle(ButtonStyle.Secondary),
+    new ButtonBuilder().setCustomId('db_btn_save_template').setLabel('💾 Guardar Plantilla').setStyle(ButtonStyle.Secondary)
+  );
+
+  const row2 = new ActionRowBuilder().addComponents(
     new ButtonBuilder().setCustomId('db_btn_auto_format').setLabel('✨ Auto-Negritas').setStyle(ButtonStyle.Success),
     new ButtonBuilder().setCustomId('db_btn_clear_draft').setLabel('🧹 Limpiar').setStyle(ButtonStyle.Danger),
     new ButtonBuilder().setCustomId('db_btn_return').setLabel('🔙 Volver').setStyle(ButtonStyle.Secondary)
@@ -605,7 +825,8 @@ function buildToolsView(state) {
     embeds: [formatEmbed],
     components: [
       new ActionRowBuilder().addComponents(templateSelect),
-      actionRow
+      row1,
+      row2
     ]
   };
 }
@@ -613,7 +834,7 @@ function buildToolsView(state) {
 function registerHandlers() {
   client.once(Events.ClientReady, async c => {
     console.log(`✅ Bot listo! Conectado como ${c.user.tag}`);
-    c.user.setActivity('📢 /hz · /anuncio', { type: ActivityType.Watching });
+    c.user.setActivity('📢 /hz · /anuncio · /plantillas', { type: ActivityType.Watching });
     loadDrafts();
 
     startScheduler(async (job) => {
@@ -630,7 +851,7 @@ function registerHandlers() {
       const { REST, Routes } = require('discord.js');
       const rest = new REST({ version: '10' }).setToken(config.token);
         await rest.put(Routes.applicationCommands(config.clientId), { body: commands });
-        console.log('✅ Comandos registrados (/hz, /anuncio, /anuncios-programados, /config y menús)!');
+        console.log('✅ Comandos registrados (/hz, /anuncio, /anuncios-programados, /config, /plantillas y menús)!');
     } catch (error) {
       console.error('Error comandos:', error.message);
     }
@@ -640,6 +861,12 @@ function registerHandlers() {
     try {
       // 0. /config y sus botones (configuración en vivo)
       if (await handleConfigInteraction(interaction, { stylePresets: STYLE_PRESETS })) return;
+
+      // 0.05 Botones de asistencia (RSVP) en anuncios publicados
+      if (await handleRsvpInteraction(interaction)) return;
+
+      // 0.08 Comando /plantillas
+      if (await handleTemplatesInteraction(interaction, { canUseAnnouncements, getUserState, stylePresets: STYLE_PRESETS })) return;
 
       // 0.1 Message Context Menu: "📢 Publicar como Anuncio"
       if (interaction.isMessageContextMenuCommand() && interaction.commandName === '📢 Publicar como Anuncio') {
@@ -702,7 +929,164 @@ function registerHandlers() {
             flags: [MessageFlags.Ephemeral]
           });
         }
-        return interaction.showModal(buildEditMessageModal(msg.channelId, msg.id, existingEmbed));
+        return interaction.reply({
+          ...buildEditPanelView(msg),
+          flags: [MessageFlags.Ephemeral]
+        });
+      }
+
+      // Edit Panel: Style / Color select
+      if (interaction.isStringSelectMenu() && interaction.customId.startsWith('edit_style:')) {
+        if (!canUseAnnouncements(interaction)) {
+          return interaction.reply({ content: '❌ No tienes permisos para editar anuncios.', flags: [MessageFlags.Ephemeral] });
+        }
+        const [, channelId, messageId] = interaction.customId.split(':');
+        const val = interaction.values[0];
+        if (val === 'custom_hex') {
+          const modal = new ModalBuilder().setCustomId(`edit_modal_hex:${channelId}:${messageId}`).setTitle('Color HEX del Anuncio');
+          const input = new TextInputBuilder().setCustomId('hex').setLabel('Código HEX (#8B5CF6)').setPlaceholder('#FF6B9D').setStyle(TextInputStyle.Short).setRequired(true).setMaxLength(7);
+          modal.addComponents(new ActionRowBuilder().addComponents(input));
+          return interaction.showModal(modal);
+        }
+        const preset = STYLE_PRESETS[val];
+        if (!preset) return interaction.reply({ content: '❌ Estilo inválido.', flags: [MessageFlags.Ephemeral] });
+        await interaction.deferUpdate();
+        const ch = client.channels.cache.get(channelId) || await client.channels.fetch(channelId).catch(() => null);
+        const targetMsg = ch && ch.isTextBased() ? await ch.messages.fetch(messageId).catch(() => null) : null;
+        if (!targetMsg || !targetMsg.embeds?.[0]) {
+          return interaction.followUp({ content: '❌ No encontré el mensaje original.', flags: [MessageFlags.Ephemeral] });
+        }
+        const edited = EmbedBuilder.from(targetMsg.embeds[0]).setColor(preset.color);
+        await targetMsg.edit({ embeds: [edited] });
+        return interaction.editReply(buildEditPanelView({
+          id: targetMsg.id,
+          channelId: targetMsg.channelId,
+          url: targetMsg.url,
+          embeds: [edited]
+        }));
+      }
+
+      // Edit Panel: Custom HEX modal submit
+      if (interaction.isModalSubmit() && interaction.customId.startsWith('edit_modal_hex:')) {
+        await interaction.deferReply({ flags: [MessageFlags.Ephemeral] });
+        const [, channelId, messageId] = interaction.customId.split(':');
+        let hex = interaction.fields.getTextInputValue('hex').trim();
+        if (!hex.startsWith('#')) hex = '#' + hex;
+        if (!/^#[0-9A-F]{6}$/i.test(hex)) {
+          return interaction.editReply({ content: '❌ Código HEX inválido. Usa formato `#RRGGBB` (ej: `#8B5CF6`).' });
+        }
+        const ch = client.channels.cache.get(channelId) || await client.channels.fetch(channelId).catch(() => null);
+        const targetMsg = ch && ch.isTextBased() ? await ch.messages.fetch(messageId).catch(() => null) : null;
+        if (!targetMsg || !targetMsg.embeds?.[0]) {
+          return interaction.editReply({ content: '❌ No encontré el mensaje original.' });
+        }
+        const edited = EmbedBuilder.from(targetMsg.embeds[0]).setColor(hex);
+        await targetMsg.edit({ embeds: [edited] });
+        return interaction.editReply({ content: `✅ Color actualizado a \`${hex.toUpperCase()}\`: [Ir al mensaje](${targetMsg.url})` });
+      }
+
+      // Edit Panel: Open Text & Images modal
+      if (interaction.isButton() && interaction.customId.startsWith('edit_btn_text:')) {
+        const [, channelId, messageId] = interaction.customId.split(':');
+        const ch = client.channels.cache.get(channelId) || await client.channels.fetch(channelId).catch(() => null);
+        const targetMsg = ch && ch.isTextBased() ? await ch.messages.fetch(messageId).catch(() => null) : null;
+        if (!targetMsg || !targetMsg.embeds?.[0]) {
+          return interaction.reply({ content: '❌ No encontré el mensaje original.', flags: [MessageFlags.Ephemeral] });
+        }
+        return interaction.showModal(buildEditMessageModal(channelId, messageId, targetMsg.embeds[0]));
+      }
+
+      // Edit Panel: Open Fields & CTA Buttons modal
+      if (interaction.isButton() && interaction.customId.startsWith('edit_btn_fields:')) {
+        const [, channelId, messageId] = interaction.customId.split(':');
+        const ch = client.channels.cache.get(channelId) || await client.channels.fetch(channelId).catch(() => null);
+        const targetMsg = ch && ch.isTextBased() ? await ch.messages.fetch(messageId).catch(() => null) : null;
+        if (!targetMsg || !targetMsg.embeds?.[0]) {
+          return interaction.reply({ content: '❌ No encontré el mensaje original.', flags: [MessageFlags.Ephemeral] });
+        }
+        return interaction.showModal(buildEditFieldsModal(channelId, messageId, targetMsg.embeds[0], extractLinkButtonsFromMessage(targetMsg)));
+      }
+
+      // Edit Panel: Save Fields & Buttons (preserving any RSVP row!)
+      if (interaction.isModalSubmit() && interaction.customId.startsWith('edit_modal_fields:')) {
+        await interaction.deferReply({ flags: [MessageFlags.Ephemeral] });
+        const [, channelId, messageId] = interaction.customId.split(':');
+        const ch = client.channels.cache.get(channelId) || await client.channels.fetch(channelId).catch(() => null);
+        const targetMsg = ch && ch.isTextBased() ? await ch.messages.fetch(messageId).catch(() => null) : null;
+        if (!targetMsg || !targetMsg.embeds?.[0]) {
+          return interaction.editReply({ content: '❌ No encontré el mensaje original.' });
+        }
+        const edited = EmbedBuilder.from(targetMsg.embeds[0]);
+        const fields = [];
+        const f1_t = interaction.fields.getTextInputValue('f1_t').trim();
+        let f1_v = interaction.fields.getTextInputValue('f1_v').trim();
+        if (f1_t && f1_v) {
+          f1_v = parseToDiscordTimestamp(f1_v, getTzOffset(interaction.guildId));
+          fields.push({ name: f1_t.slice(0, 256), value: f1_v.slice(0, 1024), inline: !f1_v.includes('<t:') && f1_v.length <= 25 });
+        }
+        const f2_t = interaction.fields.getTextInputValue('f2_t').trim();
+        let f2_v = interaction.fields.getTextInputValue('f2_v').trim();
+        if (f2_t && f2_v) {
+          f2_v = parseToDiscordTimestamp(f2_v, getTzOffset(interaction.guildId));
+          fields.push({ name: f2_t.slice(0, 256), value: f2_v.slice(0, 1024), inline: !f2_v.includes('<t:') && f2_v.length <= 25 });
+        }
+        edited.setFields(fields);
+
+        const parsedBtn = parseButtonsInput(interaction.fields.getTextInputValue('btn'));
+        edited.setURL(parsedBtn.url || null);
+
+        const preservedRsvpRows = (targetMsg.components || [])
+          .filter(isRsvpRow)
+          .map(r => ActionRowBuilder.from(r));
+        const newComponents = [];
+        const newLinkRow = embedBuilder.buildLinkButtonRow(parsedBtn);
+        if (newLinkRow) newComponents.push(newLinkRow);
+        newComponents.push(...preservedRsvpRows);
+
+        await targetMsg.edit({ embeds: [edited], components: newComponents });
+        return interaction.editReply({
+          content: `✅ Campos y botones actualizados sin volver a hacer ping: [Ir al mensaje](${targetMsg.url})`
+        });
+      }
+
+      // Edit Panel: Clone published announcement into /hz draft
+      if (interaction.isButton() && interaction.customId.startsWith('edit_btn_clone:')) {
+        if (!canUseAnnouncements(interaction)) {
+          return interaction.reply({ content: '❌ No tienes permisos para publicar anuncios.', flags: [MessageFlags.Ephemeral] });
+        }
+        const [, channelId, messageId] = interaction.customId.split(':');
+        const ch = client.channels.cache.get(channelId) || await client.channels.fetch(channelId).catch(() => null);
+        const targetMsg = ch && ch.isTextBased() ? await ch.messages.fetch(messageId).catch(() => null) : null;
+        if (!targetMsg || !targetMsg.embeds?.[0]) {
+          return interaction.reply({ content: '❌ No encontré el mensaje original.', flags: [MessageFlags.Ephemeral] });
+        }
+        const src = targetMsg.embeds[0];
+        const state = getUserState(interaction.user.id, interaction.guildId);
+        state.title = src.title || '';
+        state.description = src.description && src.description !== '\u200b' ? src.description : '';
+        state.image = src.image?.url || null;
+        state.thumbnail = src.thumbnail?.url || null;
+        state.footer = src.footer?.text || null;
+        state.url = src.url || null;
+        if (typeof src.color === 'number') {
+          state.color = `#${src.color.toString(16).padStart(6, '0').toUpperCase()}`;
+          state.themeName = `🎨 ${state.color}`;
+        }
+        state.fields = (src.fields || []).slice(0, 10).map(f => ({ name: f.name, value: f.value, inline: f.inline }));
+        const clonedBtns = extractLinkButtonsFromMessage(targetMsg).slice(0, 3);
+        state.buttons = clonedBtns;
+        state.buttonText = clonedBtns[0]?.label || null;
+        state.buttonUrl = clonedBtns[0]?.url || null;
+        state.rsvpEnabled = (targetMsg.components || []).some(isRsvpRow);
+        state.targetChannel = targetMsg.channelId;
+        state.templateName = 'CLONADO';
+        saveDrafts();
+
+        return interaction.update({
+          content: '📋 Anuncio clonado en tu panel. Ajusta lo que quieras y pulsa **📤 Publicar**.',
+          embeds: getDashboardEmbeds(state, state.lang),
+          components: buildDashboardComponents(state, state.lang, interaction.guild)
+        });
       }
 
       // Modal submit: Edit published announcement in-place
@@ -753,6 +1137,11 @@ function registerHandlers() {
           });
         }
         const state = getUserState(interaction.user.id, interaction.guildId);
+        const adjuntoOpt = interaction.options.getAttachment?.('adjunto');
+        if (adjuntoOpt?.url && (adjuntoOpt.contentType?.startsWith('image/') || /\.(png|jpe?g|gif|webp|avif)$/i.test(adjuntoOpt.name || ''))) {
+          state.image = adjuntoOpt.url;
+          saveDrafts();
+        }
         if (interaction.guild && !interaction.guild.channels.cache.has(state.targetChannel)) {
           state.targetChannel = resolveDefaultChannelId(interaction.guild, interaction.channelId);
         }
@@ -788,6 +1177,11 @@ function registerHandlers() {
         const footerOpt = interaction.options.getString('footer');
         const btnTextOpt = interaction.options.getString('boton_texto');
         const btnUrlOpt = interaction.options.getString('boton_url');
+        const btn2TextOpt = interaction.options.getString('boton2_texto');
+        const btn2UrlOpt = interaction.options.getString('boton2_url');
+        const asistenciaOpt = interaction.options.getBoolean('asistencia');
+        const reaccionesOpt = interaction.options.getString('reacciones');
+        const hiloOpt = interaction.options.getString('hilo');
         const programarOpt = interaction.options.getString('programar');
 
         const targetChannelId = canalOpt
@@ -805,6 +1199,18 @@ function registerHandlers() {
 
         const imageUrl = adjuntoOpt?.url || (imagenOpt ? imagenOpt.trim() : null);
 
+        const buttons = [];
+        if (isValidHttpUrl(btnUrlOpt)) {
+          buttons.push({ label: (btnTextOpt ? btnTextOpt.trim() : '🔗 Abrir enlace').slice(0, 80), url: btnUrlOpt.trim() });
+        }
+        if (isValidHttpUrl(btn2UrlOpt)) {
+          buttons.push({ label: (btn2TextOpt ? btn2TextOpt.trim() : '🔗 Ver más').slice(0, 80), url: btn2UrlOpt.trim() });
+        }
+
+        const reactions = reaccionesOpt !== null
+          ? parseReactionsInput(reaccionesOpt)
+          : [...(getGuildSettings(interaction.guildId).defaultReactions || [])];
+
         const payloadState = {
           lang: 'es',
           guildId: interaction.guildId,
@@ -815,10 +1221,14 @@ function registerHandlers() {
           image: imageUrl,
           thumbnail: miniaturaOpt ? miniaturaOpt.trim() : null,
           footer: footerOpt ? footerOpt.trim() : null,
-          url: isValidHttpUrl(btnUrlOpt) ? btnUrlOpt.trim() : null,
-          buttonText: btnTextOpt ? btnTextOpt.trim() : (isValidHttpUrl(btnUrlOpt) ? '🔗 Abrir enlace' : null),
-          buttonUrl: isValidHttpUrl(btnUrlOpt) ? btnUrlOpt.trim() : null,
+          url: buttons[0]?.url || null,
+          buttonText: buttons[0]?.label || null,
+          buttonUrl: buttons[0]?.url || null,
+          buttons,
           fields: [],
+          reactions,
+          rsvpEnabled: Boolean(asistenciaOpt),
+          threadName: hiloOpt ? hiloOpt.trim().slice(0, 100) : null,
           color: themeColor
         };
 
@@ -888,6 +1298,45 @@ function registerHandlers() {
           return interaction.reply({
             content: `🗑️ Anuncio programado \`${id}\` (**${removed.state?.title || 'Sin título'}**) cancelado.`,
             flags: [MessageFlags.Ephemeral]
+          });
+        }
+        if (sub === 'reprogramar') {
+          const id = interaction.options.getString('id', true).trim();
+          const cuando = interaction.options.getString('cuando', true).trim();
+          if (!getScheduled(id, interaction.guildId)) {
+            return interaction.reply({
+              content: `❌ No encontré ningún anuncio programado con ID \`${id}\`.`,
+              flags: [MessageFlags.Ephemeral]
+            });
+          }
+          const parsed = parseScheduleTime(cuando, Date.now(), getTzOffset(interaction.guildId));
+          if (!parsed.ok) {
+            return interaction.reply({ content: `❌ ${parsed.error}`, flags: [MessageFlags.Ephemeral] });
+          }
+          const updated = rescheduleJob(id, parsed.runAtMs, interaction.guildId);
+          const unix = Math.floor(updated.runAtMs / 1000);
+          return interaction.reply({
+            content: `⏰ Anuncio \`${id}\` (**${updated.state?.title || 'Sin título'}**) reprogramado para <t:${unix}:F> (<t:${unix}:R>).`,
+            flags: [MessageFlags.Ephemeral]
+          });
+        }
+        if (sub === 'publicar-ahora') {
+          const id = interaction.options.getString('id', true).trim();
+          const existing = getScheduled(id, interaction.guildId);
+          if (!existing) {
+            return interaction.reply({
+              content: `❌ No encontré ningún anuncio programado con ID \`${id}\`.`,
+              flags: [MessageFlags.Ephemeral]
+            });
+          }
+          await interaction.deferReply({ flags: [MessageFlags.Ephemeral] });
+          removeScheduled(id, interaction.guildId);
+          const res = await publishAnnouncementToChannel(interaction.guild, existing.channelId, existing.state, existing.state?.lang || 'es');
+          if (!res.ok) {
+            return interaction.editReply({ content: res.error });
+          }
+          return interaction.editReply({
+            content: `✅ Anuncio \`${id}\` publicado ahora en <#${res.channel.id}>! ([Ver mensaje](${res.sentMessage.url}))`
           });
         }
       }
@@ -1062,20 +1511,42 @@ function registerHandlers() {
         });
       }
 
-      // 6. Template Change
+      // 6. Template Change (custom or built-in)
       if (interaction.isStringSelectMenu() && interaction.customId === 'db_template') {
         const state = getUserState(interaction.user.id, interaction.guildId);
         const val = interaction.values[0];
-        const tmpl = config.templates[val];
 
-        if (tmpl) {
-          state.title = tmpl.title;
-          state.description = tmpl.description;
-          state.type = tmpl.type;
-          state.fields = [...tmpl.fields];
-          state.templateName = val.toUpperCase();
-          if (tmpl.color) state.color = tmpl.color;
-          if (tmpl.themeName) state.themeName = tmpl.themeName;
+        if (val.startsWith('custom:')) {
+          const slug = val.slice('custom:'.length);
+          const custom = getGuildTemplate(interaction.guildId, slug);
+          if (custom) {
+            state.title = custom.title;
+            state.description = custom.description;
+            state.type = custom.type;
+            state.color = custom.color;
+            state.themeName = custom.themeName;
+            state.footer = custom.footer || null;
+            state.fields = [...(custom.fields || [])];
+            state.buttons = [...(custom.buttons || [])];
+            state.url = state.buttons[0]?.url || null;
+            state.buttonText = state.buttons[0]?.label || null;
+            state.buttonUrl = state.buttons[0]?.url || null;
+            state.reactions = [...(custom.reactions || [])];
+            state.rsvpEnabled = Boolean(custom.rsvpEnabled);
+            state.threadName = custom.threadName || null;
+            state.templateName = `⭐ ${custom.name}`;
+          }
+        } else {
+          const tmpl = config.templates[val];
+          if (tmpl) {
+            state.title = tmpl.title;
+            state.description = tmpl.description;
+            state.type = tmpl.type;
+            state.fields = [...tmpl.fields];
+            state.templateName = val.toUpperCase();
+            if (tmpl.color) state.color = tmpl.color;
+            if (tmpl.themeName) state.themeName = tmpl.themeName;
+          }
         }
 
         saveDrafts();
@@ -1095,7 +1566,101 @@ function registerHandlers() {
       // 7.5 Templates & Format Button
       if (interaction.isButton() && interaction.customId === 'db_btn_format') {
         const state = getUserState(interaction.user.id, interaction.guildId);
-        return interaction.update({ content: null, ...buildToolsView(state) });
+        return interaction.update({ content: null, ...buildToolsView(state, interaction.guildId) });
+      }
+
+      // 7.6 Toggle RSVP Attendance Button
+      if (interaction.isButton() && interaction.customId === 'db_btn_rsvp') {
+        const state = getUserState(interaction.user.id, interaction.guildId);
+        state.rsvpEnabled = !state.rsvpEnabled;
+        saveDrafts();
+        return interaction.update({ content: null, ...buildToolsView(state, interaction.guildId) });
+      }
+
+      // 7.7 Extras Modal (Reactions + Auto Thread)
+      if (interaction.isButton() && interaction.customId === 'db_btn_extras') {
+        const state = getUserState(interaction.user.id, interaction.guildId);
+        const modal = new ModalBuilder().setCustomId('db_modal_extras').setTitle('Reacciones y Hilo');
+        const reactInput = new TextInputBuilder()
+          .setCustomId('reactions')
+          .setLabel('Reacciones automáticas (ej: ✨ 💖 🎉)')
+          .setPlaceholder('Deja vacío para quitar las reacciones')
+          .setStyle(TextInputStyle.Short)
+          .setRequired(false)
+          .setMaxLength(200);
+        if (state.reactions?.length) reactInput.setValue(state.reactions.join(' '));
+
+        const threadInput = new TextInputBuilder()
+          .setCustomId('thread')
+          .setLabel('Nombre del hilo de comentarios (opcional)')
+          .setPlaceholder('Ej: 💬 Charla sobre el evento')
+          .setStyle(TextInputStyle.Short)
+          .setRequired(false)
+          .setMaxLength(100);
+        if (state.threadName) threadInput.setValue(String(state.threadName).slice(0, 100));
+
+        modal.addComponents(
+          new ActionRowBuilder().addComponents(reactInput),
+          new ActionRowBuilder().addComponents(threadInput)
+        );
+        return interaction.showModal(modal);
+      }
+
+      // 7.7b Extras Modal Submit
+      if (interaction.isModalSubmit() && interaction.customId === 'db_modal_extras') {
+        const state = getUserState(interaction.user.id, interaction.guildId);
+        state.reactions = parseReactionsInput(interaction.fields.getTextInputValue('reactions'));
+        state.threadName = (interaction.fields.getTextInputValue('thread') || '').trim().slice(0, 100) || null;
+        saveDrafts();
+        return interaction.update({ content: null, ...buildToolsView(state, interaction.guildId) });
+      }
+
+      // 7.8 Save Current Draft as Custom Template
+      if (interaction.isButton() && interaction.customId === 'db_btn_save_template') {
+        const state = getUserState(interaction.user.id, interaction.guildId);
+        if (!state.title || !state.description) {
+          return interaction.reply({
+            content: '❌ Primero escribe un título y mensaje (botón **📝 Escribir**) antes de guardar la plantilla.',
+            flags: [MessageFlags.Ephemeral]
+          });
+        }
+        const modal = new ModalBuilder().setCustomId('db_modal_save_template').setTitle('Guardar como Plantilla');
+        const nameInput = new TextInputBuilder()
+          .setCustomId('name')
+          .setLabel('Nombre de la plantilla')
+          .setPlaceholder('Ej: Apertura Viernes')
+          .setStyle(TextInputStyle.Short)
+          .setRequired(true)
+          .setMaxLength(60);
+        modal.addComponents(new ActionRowBuilder().addComponents(nameInput));
+        return interaction.showModal(modal);
+      }
+
+      // 7.8b Save Template Modal Submit
+      if (interaction.isModalSubmit() && interaction.customId === 'db_modal_save_template') {
+        const state = getUserState(interaction.user.id, interaction.guildId);
+        const name = interaction.fields.getTextInputValue('name').trim();
+        const res = saveGuildTemplate(interaction.guildId, name, {
+          title: state.title,
+          description: state.description,
+          type: state.type,
+          color: state.color,
+          themeName: state.themeName,
+          footer: state.footer,
+          fields: state.fields,
+          buttons: state.buttons,
+          reactions: state.reactions,
+          rsvpEnabled: state.rsvpEnabled,
+          threadName: state.threadName,
+          updatedBy: interaction.user.id
+        });
+        if (!res.ok) {
+          return interaction.reply({ content: `❌ ${res.error}`, flags: [MessageFlags.Ephemeral] });
+        }
+        return interaction.update({
+          content: `✅ Plantilla **${res.template.name}** ${res.updated ? 'actualizada' : 'guardada'}. Ya aparece en el selector de abajo.`,
+          ...buildToolsView(state, interaction.guildId)
+        });
       }
 
       // Auto Format Button
@@ -1222,11 +1787,12 @@ function registerHandlers() {
           fields.push({ name: f2_t, value: f2_v, inline: true });
         }
 
-        const btnParsed = parseUrlOrButton(interaction.fields.getTextInputValue('btn'));
+        const btnParsed = parseButtonsInput(interaction.fields.getTextInputValue('btn'));
         state.fields = fields;
         state.url = btnParsed.url;
         state.buttonText = btnParsed.buttonText;
         state.buttonUrl = btnParsed.buttonUrl;
+        state.buttons = btnParsed.buttons;
         saveDrafts();
 
         return interaction.update({
@@ -1339,6 +1905,9 @@ module.exports = {
   buildContentModal,
   buildFieldsModal,
   buildEditMessageModal,
+  buildEditFieldsModal,
+  buildEditPanelView,
+  buildToolsView,
   buildDashboardComponents,
   buildEmbed,
   getDefaultState,

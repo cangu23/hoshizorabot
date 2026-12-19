@@ -82,13 +82,23 @@ Admins (**Manage Server**) can change the bot from Discord without touching code
 | `/config ver` | Shows current settings + buttons to turn features on/off |
 | `/config canales` | Default announcement channel and/or command channel |
 | `/config staff` | Add/remove roles allowed to use `/hz`, `/anuncio`, etc. |
-| `/config predeterminados` | Default mention, style/color, footer and UTC offset |
+| `/config predeterminados` | Default mention, style/color, footer, UTC offset, default reactions & auto-crosspost |
 | `/config funciones` | Enable/disable: panel `/hz`, `/anuncio`, scheduling, context menus, Christend orders |
 | `/config restablecer` | Reset to defaults |
 
 > Announcement commands are visible to everyone; the bot checks access (staff roles, command channel, or Manage Messages). To hide them from regular members, use **Server Settings → Integrations → Hoshizora Maid**.
 >
-> ⚠️ On hosts with an ephemeral disk (Render free), `data/settings.json` resets on redeploy.
+> ⚠️ On hosts with an ephemeral disk (Render free), `data/*.json` (`settings.json`, `templates.json`, `rsvp.json`) and `scheduled.json` reset on redeploy.
+
+## Enhanced Announcements & Reader Experience
+
+- **Interactive RSVP buttons (`asistencia`):** Adds `✅ Asistiré`, `🤔 Tal vez`, `❌ No puedo`, and `👥 Ver lista` (ephemeral mention list) to any announcement; persisted in `data/rsvp.json`.
+- **Up to 3 CTA link buttons:** Separate with `;` in `/hz → Campos / Botones` (`Texto | https://... ; Texto 2 | https://...`) or use `boton_texto`/`boton_url` and `boton2_texto`/`boton2_url` in `/anuncio`.
+- **Auto-reactions, threads & crossposting:** Automatic emoji reactions (up to 5), optional discussion thread (`hilo`), and auto-crosspost in Announcement channels (toggleable via `/config predeterminados auto_publicar`).
+- **Permanent attachment images:** Direct image uploads via `/hz adjunto:` and `/anuncio adjunto:` are re-uploaded as `attachment://` so Discord CDN links don't expire.
+- **Custom templates (`/plantillas`):** Save, list, and delete reusable server templates (`data/templates.json`) with `/plantillas` or `💾 Guardar Plantilla` inside `/hz → ✨ Más Opciones`.
+- **Full Edit Panel (`✏️ Editar Anuncio`):** Change border color/HEX, text/images, fields and CTA buttons (without removing RSVP buttons), or **Clone into `/hz`** without re-pinging.
+- **Schedule management:** `/anuncios-programados ver | cancelar | reprogramar | publicar-ahora`.
 
 ## Customization
 

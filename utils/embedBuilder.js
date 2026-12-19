@@ -1,6 +1,6 @@
 const { EmbedBuilder, ActionRowBuilder, ButtonBuilder, ButtonStyle } = require('discord.js');
 const config = require('../config');
-const { isValidHttpUrl } = require('./formatting');
+const { isValidHttpUrl, truncateText } = require('./formatting');
 
 const texts = {
   es: {
@@ -60,10 +60,10 @@ class AnnouncementEmbedBuilder {
     } = options;
 
     const t = this.getText(lang);
-    const safeTitle = String(title || t.defaultFooter).slice(0, 256);
-    const safeDescription = String(description || '').slice(0, 4096);
+    const safeTitle = truncateText(title || t.defaultFooter, 256);
+    const safeDescription = truncateText(description || '', 4096);
     const safeFooter = footer && String(footer).trim()
-      ? String(footer).trim().slice(0, 2048)
+      ? truncateText(String(footer).trim(), 2048)
       : t.defaultFooter;
     const resolvedIcon = isValidHttpUrl(botIcon) ? botIcon : undefined;
 
@@ -73,13 +73,15 @@ class AnnouncementEmbedBuilder {
       .setDescription(safeDescription || '\u200b');
 
     if (isValidHttpUrl(url)) embed.setURL(url.trim());
-    if (isValidHttpUrl(image)) embed.setImage(image.trim());
+    if (isValidHttpUrl(image) || (typeof image === 'string' && image.startsWith('attachment://'))) {
+      embed.setImage(image.trim());
+    }
     if (isValidHttpUrl(thumbnail)) embed.setThumbnail(thumbnail.trim());
 
     if (Array.isArray(fields) && fields.length > 0) {
       const formattedFields = fields.slice(0, 25).map(f => {
-        const name = String(f.name || 'Campo').slice(0, 256) || 'Campo';
-        const value = String(f.value || '—').slice(0, 1024) || '—';
+        const name = truncateText(f.name || 'Campo', 256) || 'Campo';
+        const value = truncateText(f.value || '—', 1024) || '—';
         const isLongOrTimestamp = value.includes('<t:') || value.length > 25;
         return {
           name,
@@ -118,7 +120,7 @@ class AnnouncementEmbedBuilder {
 
   createPromotional(options = {}) {
     const t = this.getText(options.lang);
-    const authorName = '🎯 ' + (options.lang === 'en' ? 'PROMOTION' : 'PROMOCIÓN');
+    const authorName = options.lang === 'en' ? '🎯 PROMOTION · Hoshizora Maid' : '🎯 PROMOCIÓN · Hoshizora Maid';
     return this.createAnnouncement({
       ...options,
       color: options.color || config.colors.secondary,
@@ -129,7 +131,7 @@ class AnnouncementEmbedBuilder {
 
   createEvent(options = {}) {
     const t = this.getText(options.lang);
-    const authorName = '🎪 ' + (options.lang === 'en' ? 'EVENT' : 'EVENTO');
+    const authorName = options.lang === 'en' ? '🎪 EVENT · Gremio Estelar' : '🎪 EVENTO · Gremio Estelar';
     return this.createAnnouncement({
       ...options,
       color: options.color || config.colors.premium,
@@ -140,7 +142,7 @@ class AnnouncementEmbedBuilder {
 
   createNews(options = {}) {
     const t = this.getText(options.lang);
-    const authorName = '📋 ' + (options.lang === 'en' ? 'NEWS' : 'NOTICIAS');
+    const authorName = options.lang === 'en' ? '📋 NEWS · Official Notice' : '📋 NOTICIAS · Comunicado Oficial';
     return this.createAnnouncement({
       ...options,
       color: options.color || config.colors.primary,
@@ -151,7 +153,7 @@ class AnnouncementEmbedBuilder {
 
   createSpecial(options = {}) {
     const t = this.getText(options.lang);
-    const authorName = '⭐ ' + (options.lang === 'en' ? 'SPECIAL' : 'ESPECIAL');
+    const authorName = options.lang === 'en' ? '⭐ SPECIAL · Hoshizora Maid' : '⭐ ESPECIAL · Hoshizora Maid';
     return this.createAnnouncement({
       ...options,
       color: options.color || config.colors.premium,
@@ -178,13 +180,25 @@ class AnnouncementEmbedBuilder {
     }
     const fieldsCount = (settings.fields || []).length;
     if (fieldsCount > 0) extras.push(`${fieldsCount} campo(s)`);
-    if (settings.buttonUrl && settings.buttonText) extras.push(`Botón: ${settings.buttonText}`);
+    if (Array.isArray(settings.buttons) && settings.buttons.length > 0) {
+      extras.push(`Botones: ${settings.buttons.map(b => b.label).join(', ')}`);
+    } else if (settings.buttonUrl && settings.buttonText) {
+      extras.push(`Botón: ${settings.buttonText}`);
+    }
     if (settings.image) extras.push('🖼️ Imagen');
+    if (settings.rsvpEnabled) extras.push('🎟️ Asistencia RSVP');
+    if (Array.isArray(settings.reactions) && settings.reactions.length > 0) {
+      extras.push(`✨ Reacciones: ${settings.reactions.join(' ')}`);
+    }
+    if (settings.threadName) extras.push(`🧵 Hilo: ${settings.threadName}`);
 
     const hasDraft = Boolean(settings.title && settings.description);
-    const statusLine = hasDraft
+    let statusLine = hasDraft
       ? '✅ **Vista previa lista abajo** — Revisa que todo esté bien y pulsa **📤 Publicar** (o **⏰ Programar**).'
       : '**Paso 1:** Elige canal, mención y estilo abajo.\n**Paso 2:** Pulsa **📝 Escribir** para poner tu texto.\n**Paso 3:** Revisa la vista previa y pulsa **📤 Publicar**.';
+    if (settings.mention === '@everyone' || settings.mention === '@here') {
+      statusLine += `\n⚠️ *Atención: este envío hará ping a **${settings.mention}**.*`;
+    }
 
     const resolvedIcon = isValidHttpUrl(botIcon) ? botIcon : undefined;
 
@@ -212,14 +226,25 @@ class AnnouncementEmbedBuilder {
   }
 
   buildLinkButtonRow(settings = {}) {
-    if (!settings.buttonText || !isValidHttpUrl(settings.buttonUrl)) {
+    let valid = [];
+    if (Array.isArray(settings.buttons) && settings.buttons.length > 0) {
+      valid = settings.buttons
+        .filter(b => b && b.label && isValidHttpUrl(b.url))
+        .slice(0, 5);
+    }
+    if (valid.length === 0 && settings.buttonText && isValidHttpUrl(settings.buttonUrl)) {
+      valid = [{ label: settings.buttonText, url: settings.buttonUrl }];
+    }
+    if (valid.length === 0) {
       return null;
     }
     return new ActionRowBuilder().addComponents(
-      new ButtonBuilder()
-        .setStyle(ButtonStyle.Link)
-        .setLabel(String(settings.buttonText).slice(0, 80))
-        .setURL(settings.buttonUrl.trim())
+      valid.map(b =>
+        new ButtonBuilder()
+          .setStyle(ButtonStyle.Link)
+          .setLabel(String(b.label).slice(0, 80))
+          .setURL(b.url.trim())
+      )
     );
   }
 }

@@ -4,17 +4,26 @@ const os = require('node:os');
 const fs = require('node:fs');
 const path = require('node:path');
 
-// Aísla la configuración en vivo de los tests (nunca toca data/settings.json real)
+// Aísla los archivos JSON en vivo de los tests (nunca toca data/*.json real)
 const TEST_SETTINGS_FILE = path.join(os.tmpdir(), `hz-settings-test-${process.pid}-${Date.now()}.json`);
+const TEST_TEMPLATES_FILE = path.join(os.tmpdir(), `hz-templates-test-${process.pid}-${Date.now()}.json`);
+const TEST_RSVP_FILE = path.join(os.tmpdir(), `hz-rsvp-test-${process.pid}-${Date.now()}.json`);
 process.env.HZ_SETTINGS_FILE = TEST_SETTINGS_FILE;
+process.env.HZ_TEMPLATES_FILE = TEST_TEMPLATES_FILE;
+process.env.HZ_RSVP_FILE = TEST_RSVP_FILE;
 process.on('exit', () => {
-  try { fs.unlinkSync(TEST_SETTINGS_FILE); } catch {}
+  for (const f of [TEST_SETTINGS_FILE, TEST_TEMPLATES_FILE, TEST_RSVP_FILE]) {
+    try { fs.unlinkSync(f); } catch {}
+  }
 });
 
 const {
   buildContentModal,
   buildFieldsModal,
   buildEditMessageModal,
+  buildEditFieldsModal,
+  buildEditPanelView,
+  buildToolsView,
   buildDashboardComponents,
   buildEmbed,
   getDefaultState,
@@ -23,9 +32,14 @@ const {
 const embedBuilder = require('../utils/embedBuilder');
 const {
   isValidHttpUrl,
+  isDiscordCdnUrl,
+  extractAttachmentFilename,
+  truncateText,
   parseToDiscordTimestamp,
   parseScheduleTime,
   autoFormatMarkdown,
+  parseReactionsInput,
+  parseButtonsInput,
   parseUrlOrButton
 } = require('../utils/formatting');
 const scheduler = require('../utils/scheduler');
@@ -403,4 +417,258 @@ test('/config slash subcommands update channels, staff roles, defaults, features
   assert.equal(s.features.agentWorker, true);
 
   resetGuildSettings(guildId);
+});
+
+// ───────────── Mejoras de anuncios, plantillas y RSVP ─────────────
+
+const { createTemplateStore, slugifyTemplateName, MAX_TEMPLATES_PER_GUILD } = require('../utils/templates');
+const { handleTemplatesInteraction } = require('../modules/templatesCommand');
+const { createRsvpStore } = require('../utils/rsvp');
+const { buildRsvpRow, isRsvpRow, handleRsvpInteraction } = require('../modules/rsvpHandler');
+const { ActionRowBuilder, ButtonBuilder, ButtonStyle } = require('discord.js');
+
+test('Formatting helpers: multi-buttons, reactions, Discord CDN detection and truncation', () => {
+  const multi = parseButtonsInput('Web | https://gremioestelar.com ; Reglas | https://a.com ; Extra | https://b.com ; Ignorado | https://c.com');
+  assert.equal(multi.buttons.length, 3);
+  assert.equal(multi.buttonText, 'Web');
+  assert.equal(multi.buttonUrl, 'https://gremioestelar.com');
+
+  const row = embedBuilder.buildLinkButtonRow({ buttons: multi.buttons }).toJSON();
+  assert.equal(row.components.length, 3);
+  assert.equal(row.components[1].label, 'Reglas');
+
+  assert.deepEqual(parseReactionsInput('✨, 💖 ✨ 🎉 <a:star:12345678901234567> invalid abc'), ['✨', '💖', '🎉', '<a:star:12345678901234567>']);
+  assert.deepEqual(parseReactionsInput('ninguna'), []);
+
+  assert.equal(isDiscordCdnUrl('https://cdn.discordapp.com/attachments/1/2/banner.png?ex=123'), true);
+  assert.equal(isDiscordCdnUrl('https://media.discordapp.net/attachments/1/2/pic.webp'), true);
+  assert.equal(isDiscordCdnUrl('https://example.com/banner.png'), false);
+
+  assert.equal(extractAttachmentFilename('https://cdn.discordapp.com/attachments/1/2/mi%20imagen.png?ex=1'), 'mi_imagen.png');
+  assert.equal(extractAttachmentFilename('https://cdn.discordapp.com/attachments/1/2/noext'), 'anuncio.png');
+
+  assert.equal(truncateText('abcdef', 5), 'abcd…');
+  assert.equal(truncateText('abc', 5), 'abc');
+});
+
+test('Custom templates store enforces slugify, limit 15, updates, persistence and removal', () => {
+  const file = path.join(os.tmpdir(), `hz-tpl-${Date.now()}.json`);
+  try {
+    const store = createTemplateStore(file);
+    assert.equal(slugifyTemplateName('Apertura Café #1!'), 'apertura_cafe_1');
+
+    const first = store.save('g1', 'Apertura Café', { title: 'Abrimos', description: 'Bienvenidos', rsvpEnabled: true, reactions: ['☕'] });
+    assert.equal(first.ok, true);
+    assert.equal(first.updated, false);
+
+    const upd = store.save('g1', 'Apertura Café', { title: 'Abrimos Hoy', description: 'Actualizado' });
+    assert.equal(upd.ok, true);
+    assert.equal(upd.updated, true);
+    assert.equal(store.get('g1', 'apertura_cafe').title, 'Abrimos Hoy');
+
+    // Fill to limit
+    for (let i = 2; i <= MAX_TEMPLATES_PER_GUILD; i++) {
+      assert.equal(store.save('g1', `Tpl ${i}`, { title: `T${i}`, description: 'D' }).ok, true);
+    }
+    const overflow = store.save('g1', 'Tpl Overflow', { title: 'X', description: 'Y' });
+    assert.equal(overflow.ok, false);
+    assert.equal(createTemplateStore(file).list('g1').length, MAX_TEMPLATES_PER_GUILD);
+
+    assert.ok(store.remove('g1', 'apertura_cafe'));
+    assert.equal(store.list('g1').length, MAX_TEMPLATES_PER_GUILD - 1);
+  } finally {
+    if (fs.existsSync(file)) fs.unlinkSync(file);
+  }
+});
+
+test('/plantillas command saves from options and draft, lists, and deletes', async () => {
+  const guildId = 'guild_tpl_1';
+  const draftState = { ...getDefaultState(guildId), title: 'Borrador Título', description: 'Borrador Texto', rsvpEnabled: true };
+  const runTpl = async (sub, opts = {}) => {
+    const calls = {};
+    const interaction = {
+      guildId,
+      user: { id: 'u_admin' },
+      commandName: 'plantillas',
+      isChatInputCommand: () => true,
+      options: {
+        getSubcommand: () => sub,
+        getString: k => opts[k] ?? null,
+        getBoolean: k => opts[k] ?? null
+      },
+      reply: async p => { calls.reply = p; }
+    };
+    const handled = await handleTemplatesInteraction(interaction, {
+      canUseAnnouncements: () => true,
+      getUserState: () => draftState,
+      stylePresets: { maid: { type: 'special', color: '#FF6B9D', themeName: '🌸 Rosa Maid' } }
+    });
+    assert.equal(handled, true);
+    return calls.reply;
+  };
+
+  const r1 = await runTpl('guardar', { nombre: 'Maid Night', titulo: 'Noche Maid', mensaje: 'Hola\\nTodos', estilo: 'maid', reacciones: '🌸 ✨', asistencia: true });
+  assert.match(r1.content, /creada/);
+
+  const r2 = await runTpl('guardar', { nombre: 'Desde Borrador' });
+  assert.match(r2.content, /creada/);
+
+  const rList = await runTpl('ver');
+  assert.match(rList.embeds[0].toJSON().fields[0].value, /Maid Night/);
+  assert.match(rList.embeds[0].toJSON().fields[0].value, /Desde Borrador/);
+
+  const rDel = await runTpl('eliminar', { nombre: 'Maid Night' });
+  assert.match(rDel.content, /eliminada/);
+
+  await runTpl('eliminar', { nombre: 'Desde Borrador' });
+});
+
+test('RSVP store & handler toggle add/move/remove, preserve link buttons, and show ephemeral list', async () => {
+  const file = path.join(os.tmpdir(), `hz-rsvp-${Date.now()}.json`);
+  try {
+    const store = createRsvpStore(file);
+    store.register('msg_1', { guildId: 'g1', channelId: 'c1', title: 'Evento Estelar' });
+
+    assert.equal(store.toggle('msg_1', 'u1', 'yes').status, 'added');
+    assert.equal(store.toggle('msg_1', 'u1', 'maybe').status, 'moved');
+    assert.equal(store.get('msg_1').yes.length, 0);
+    assert.equal(store.get('msg_1').maybe.length, 1);
+    assert.equal(createRsvpStore(file).get('msg_1').maybe[0], 'u1');
+
+    const ctaRow = new ActionRowBuilder().addComponents(
+      new ButtonBuilder().setStyle(ButtonStyle.Link).setLabel('Web').setURL('https://gremioestelar.com')
+    );
+    const initialRsvpRow = buildRsvpRow(store.get('msg_1'));
+    assert.equal(isRsvpRow(initialRsvpRow), true);
+    assert.equal(isRsvpRow(ctaRow), false);
+
+    const calls = {};
+    const pressYes = {
+      guildId: 'g1',
+      channelId: 'c1',
+      user: { id: 'u2' },
+      customId: 'rsvp:yes',
+      isButton: () => true,
+      message: {
+        id: 'msg_1',
+        embeds: [{ title: 'Evento Estelar' }],
+        components: [ctaRow, initialRsvpRow]
+      },
+      update: async p => { calls.update = p; }
+    };
+    assert.equal(await handleRsvpInteraction(pressYes, store), true);
+    assert.equal(calls.update.components.length, 2, 'conserva la fila del botón CTA');
+    assert.equal(calls.update.components[0].toJSON().components[0].url, 'https://gremioestelar.com');
+    assert.match(calls.update.components[1].toJSON().components[0].label, /\(1\)/);
+
+    const listCalls = {};
+    await handleRsvpInteraction({
+      customId: 'rsvp:list',
+      isButton: () => true,
+      message: { id: 'msg_1', embeds: [{ title: 'Evento Estelar' }] },
+      reply: async p => { listCalls.reply = p; }
+    }, store);
+    assert.match(listCalls.reply.embeds[0].toJSON().fields[0].value, /<@u2>/);
+    assert.match(listCalls.reply.embeds[0].toJSON().fields[1].value, /<@u1>/);
+
+    assert.equal(store.toggle('msg_1', 'u2', 'yes').status, 'removed');
+  } finally {
+    if (fs.existsSync(file)) fs.unlinkSync(file);
+  }
+});
+
+test('Scheduler rescheduleJob & getScheduled update pending timestamp', () => {
+  const tmpFile = path.join(os.tmpdir(), `hz-test-resch-${Date.now()}.json`);
+  try {
+    scheduler.loadScheduled(tmpFile);
+    const job = scheduler.addScheduled({
+      guildId: 'g_resch',
+      channelId: 'c1',
+      authorId: 'u1',
+      runAtMs: 5000,
+      state: { title: 'Mover' }
+    }, tmpFile);
+    assert.equal(scheduler.getScheduled(job.id, 'g_resch').runAtMs, 5000);
+    assert.equal(scheduler.getScheduled(job.id, 'otra'), null);
+    assert.equal(scheduler.rescheduleJob(job.id, 9999, 'g_resch', tmpFile).runAtMs, 9999);
+    assert.equal(scheduler.getScheduled(job.id, 'g_resch').runAtMs, 9999);
+  } finally {
+    if (fs.existsSync(tmpFile)) fs.unlinkSync(tmpFile);
+  }
+});
+
+test('Settings defaults & /config predeterminados support reacciones and auto_publicar', async () => {
+  const { getGuildSettings } = require('../utils/settings');
+  const guildId = 'guild_cfg_4';
+  resetGuildSettings(guildId);
+  assert.deepEqual(getGuildSettings(guildId).defaultReactions, []);
+  assert.equal(getGuildSettings(guildId).autoCrosspost, true);
+
+  let replyPayload;
+  await handleConfigInteraction({
+    guildId,
+    commandName: 'config',
+    memberPermissions: new PermissionsBitField(PermissionFlagsBits.ManageGuild),
+    isChatInputCommand: () => true,
+    isButton: () => false,
+    options: {
+      getSubcommand: () => 'predeterminados',
+      getChannel: () => null,
+      getRole: () => null,
+      getString: k => (k === 'reacciones' ? '✨ 💖' : null),
+      getInteger: () => null,
+      getBoolean: k => (k === 'auto_publicar' ? false : null)
+    },
+    reply: async p => { replyPayload = p; }
+  });
+  const s = getGuildSettings(guildId);
+  assert.deepEqual(s.defaultReactions, ['✨', '💖']);
+  assert.equal(s.autoCrosspost, false);
+  assert.ok(replyPayload.embeds[0].toJSON().fields.some(f => f.name.includes('Auto-publicar')));
+  resetGuildSettings(guildId);
+});
+
+test('Upgraded Tools View, Edit Panel, Edit Fields Modal and /hz warning respect Discord limits', () => {
+  const { saveGuildTemplate, deleteGuildTemplate } = require('../utils/templates');
+  const guildId = 'guild_ui_1';
+  saveGuildTemplate(guildId, 'Prueba UI', { title: 'Titulo UI', description: 'Cuerpo UI' });
+  try {
+    const state = {
+      ...getDefaultState(guildId),
+      mention: '@everyone',
+      rsvpEnabled: true,
+      reactions: ['✨'],
+      threadName: 'Hilo de Prueba',
+      buttons: [{ label: 'Web', url: 'https://gremioestelar.com' }]
+    };
+
+    const dashRows = buildDashboardComponents(state, 'es', null);
+    assert.equal(dashRows.length, 4);
+    assert.match(dashRows[3].toJSON().components[1].label, /@everyone/);
+
+    const tools = buildToolsView(state, guildId);
+    assert.ok(tools.components.length <= 5);
+    const tplOptions = tools.components[0].toJSON().components[0].options;
+    assert.ok(tplOptions.some(o => o.value === 'custom:prueba_ui'));
+    assert.ok(tools.components[1].toJSON().components.length <= 5);
+    assert.ok(tools.components[2].toJSON().components.length <= 5);
+
+    const panel = buildEditPanelView({
+      id: '999',
+      channelId: '888',
+      url: 'https://discord.com/channels/1/888/999',
+      embeds: [{ title: 'Anuncio Demo', color: 0x8b5cf6 }]
+    });
+    assert.equal(panel.components.length, 2);
+
+    const editFieldsModal = buildEditFieldsModal(
+      '888',
+      '999',
+      { fields: [{ name: 'Fecha', value: 'Hoy' }] },
+      [{ label: 'Ir', url: 'https://gremioestelar.com' }]
+    ).toJSON();
+    assert.equal(editFieldsModal.components.length, 5);
+  } finally {
+    deleteGuildTemplate(guildId, 'prueba_ui');
+  }
 });

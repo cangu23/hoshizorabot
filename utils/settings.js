@@ -27,6 +27,8 @@ function getDefaultSettings() {
     defaultStyle: null,
     footerText: null,
     tzOffset: null,
+    defaultReactions: [],
+    autoCrosspost: true,
     features: Object.fromEntries(Object.keys(FEATURES).map(k => [k, true]))
   };
 }
@@ -48,6 +50,10 @@ function normalize(raw) {
     const n = Number(out.tzOffset);
     out.tzOffset = Number.isFinite(n) && n >= -12 && n <= 14 ? n : null;
   }
+  out.defaultReactions = Array.isArray(raw.defaultReactions)
+    ? [...new Set(raw.defaultReactions.map(String).map(s => s.trim()).filter(Boolean))].slice(0, 5)
+    : [];
+  out.autoCrosspost = typeof raw.autoCrosspost === 'boolean' ? raw.autoCrosspost : true;
   return out;
 }
 
