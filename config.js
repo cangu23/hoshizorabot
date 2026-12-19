@@ -15,12 +15,6 @@ module.exports = {
       general: process.env.ANNOUNCEMENT_GENERAL || '1334516549566070894'
     }
   },
-  instagram: {
-    username: process.env.INSTAGRAM_USERNAME || 'hoshizoramaid',
-    profileUrl: 'https://www.instagram.com/hoshizoramaid/',
-    channelId: process.env.INSTAGRAM_CHANNEL_ID || process.env.ANNOUNCEMENT_HOSHIZORA || '1544419408829612042',
-    rssUrl: process.env.INSTAGRAM_RSS_URL || ''
-  },
   colors: {
     primary: '#00D4FF',
     secondary: '#FF6B9D',

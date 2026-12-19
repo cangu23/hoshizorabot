@@ -12,14 +12,14 @@ const commands = [
   {
     name: 'hz',
     type: ApplicationCommandType.ChatInput,
-    description: 'Abre el panel interactivo de anuncios de Hoshizora Maid',
-    default_member_permissions: String(PermissionFlagsBits.ManageMessages)
+    dm_permission: false,
+    description: 'Abre el panel interactivo de anuncios de Hoshizora Maid'
   },
   {
     name: 'anuncio',
     type: ApplicationCommandType.ChatInput,
+    dm_permission: false,
     description: 'Publica o programa un anuncio con embed, imagen adjunta y botón opcional',
-    default_member_permissions: String(PermissionFlagsBits.ManageMessages),
     options: [
       {
         name: 'titulo',
@@ -132,8 +132,8 @@ const commands = [
   {
     name: 'anuncios-programados',
     type: ApplicationCommandType.ChatInput,
+    dm_permission: false,
     description: 'Lista o cancela anuncios programados pendientes',
-    default_member_permissions: String(PermissionFlagsBits.ManageMessages),
     options: [
       {
         name: 'ver',
@@ -156,32 +156,70 @@ const commands = [
     ]
   },
   {
-    name: 'instagram',
+    name: 'config',
     type: ApplicationCommandType.ChatInput,
-    description: 'Configura y gestiona anuncios automáticos de Instagram en Discord',
-    default_member_permissions: String(PermissionFlagsBits.ManageMessages),
+    description: 'Configura Hoshizora Maid en vivo (canales, permisos, valores por defecto y funciones)',
+    default_member_permissions: String(PermissionFlagsBits.ManageGuild),
+    dm_permission: false,
     options: [
       {
-        name: 'configurar',
-        description: 'Configura el canal, cuenta, mención o feed RSS de Instagram',
+        name: 'ver',
+        description: 'Muestra la configuración actual y botones para activar/desactivar funciones',
+        type: ApplicationCommandOptionType.Subcommand
+      },
+      {
+        name: 'canales',
+        description: 'Cambia el canal de anuncios por defecto y/o el canal de comandos',
         type: ApplicationCommandOptionType.Subcommand,
         options: [
           {
-            name: 'canal',
-            description: 'Canal de Discord donde se anunciarán las publicaciones',
+            name: 'anuncios',
+            description: 'Canal donde se publican los anuncios por defecto',
             type: ApplicationCommandOptionType.Channel,
             channel_types: [ChannelType.GuildText, ChannelType.GuildAnnouncement],
-            required: true
-          },
-          {
-            name: 'cuenta',
-            description: 'Usuario de Instagram (con o sin @, ej: gremioestelar)',
-            type: ApplicationCommandOptionType.String,
             required: false
           },
           {
+            name: 'comandos',
+            description: 'Canal donde cualquiera puede usar el panel (sin permisos de staff)',
+            type: ApplicationCommandOptionType.Channel,
+            channel_types: [ChannelType.GuildText],
+            required: false
+          }
+        ]
+      },
+      {
+        name: 'staff',
+        description: 'Gestiona los roles que pueden usar los comandos de anuncios',
+        type: ApplicationCommandOptionType.Subcommand,
+        options: [
+          {
+            name: 'accion',
+            description: 'Qué hacer con el rol',
+            type: ApplicationCommandOptionType.String,
+            required: true,
+            choices: [
+              { name: '➕ Agregar rol', value: 'add' },
+              { name: '➖ Quitar rol', value: 'remove' },
+              { name: '🧹 Quitar todos', value: 'clear' }
+            ]
+          },
+          {
+            name: 'rol',
+            description: 'Rol a agregar o quitar',
+            type: ApplicationCommandOptionType.Role,
+            required: false
+          }
+        ]
+      },
+      {
+        name: 'predeterminados',
+        description: 'Valores por defecto de los anuncios nuevos',
+        type: ApplicationCommandOptionType.Subcommand,
+        options: [
+          {
             name: 'mencion',
-            description: 'Ping por defecto al publicar desde Instagram',
+            description: 'Mención por defecto',
             type: ApplicationCommandOptionType.String,
             required: false,
             choices: [
@@ -192,105 +230,91 @@ const commands = [
           },
           {
             name: 'rol',
-            description: 'Rol específico a mencionar (anula la opción mencion)',
+            description: 'Rol a mencionar por defecto (anula la opción mencion)',
             type: ApplicationCommandOptionType.Role,
             required: false
           },
           {
-            name: 'rss_url',
-            description: 'URL de feed RSS/Atom (ej: RSS.app, RSSHub o FetchRSS)',
+            name: 'estilo',
+            description: 'Estilo y color por defecto',
             type: ApplicationCommandOptionType.String,
-            required: false
+            required: false,
+            choices: [
+              { name: '🌸 Hoshizora Maid (Rosa)', value: 'maid' },
+              { name: '✦ Promocional Estelar (Violeta)', value: 'promo' },
+              { name: '🎪 Evento del Gremio (Oro)', value: 'event' },
+              { name: '📋 Noticias / Aviso (Cian)', value: 'news' },
+              { name: '🔴 Alerta / Urgente (Rojo)', value: 'alert' },
+              { name: '🟢 Novedad / Logro (Esmeralda)', value: 'green' }
+            ]
           },
           {
-            name: 'mensaje',
-            description: 'Encabezado personalizado del anuncio de Instagram',
+            name: 'footer',
+            description: 'Texto al pie por defecto (escribe "ninguno" para volver al original)',
             type: ApplicationCommandOptionType.String,
-            required: false
+            required: false,
+            max_length: 2048
+          },
+          {
+            name: 'zona_horaria',
+            description: 'Desfase UTC para programar (ej: -5 Perú/Colombia, -6 México, -3 Argentina)',
+            type: ApplicationCommandOptionType.Integer,
+            required: false,
+            min_value: -12,
+            max_value: 14
           }
         ]
       },
       {
-        name: 'estado',
-        description: 'Muestra la configuración de Instagram y la URL privada del Webhook',
-        type: ApplicationCommandOptionType.Subcommand
-      },
-      {
-        name: 'probar',
-        description: 'Envía un anuncio de prueba de Instagram al canal configurado',
-        type: ApplicationCommandOptionType.Subcommand
-      },
-      {
-        name: 'comprobar',
-        description: 'Busca publicaciones nuevas ahora (si usas RSS o Graph API)',
+        name: 'funciones',
+        description: 'Activa o desactiva una función del bot',
         type: ApplicationCommandOptionType.Subcommand,
         options: [
           {
-            name: 'publicar_ultimo',
-            description: 'Si es la primera revisión, publicar también el post más reciente',
+            name: 'funcion',
+            description: 'Función a cambiar',
+            type: ApplicationCommandOptionType.String,
+            required: true,
+            choices: [
+              { name: '📢 Panel /hz', value: 'panel' },
+              { name: '⚡ /anuncio', value: 'quickAnnounce' },
+              { name: '⏰ Programación de anuncios', value: 'scheduling' },
+              { name: '🖱️ Menús contextuales', value: 'contextMenus' },
+              { name: '🤖 Órdenes de Christend', value: 'agentWorker' }
+            ]
+          },
+          {
+            name: 'activa',
+            description: 'True para activar, False para desactivar',
             type: ApplicationCommandOptionType.Boolean,
-            required: false
+            required: true
           }
         ]
       },
       {
-        name: 'publicar',
-        description: 'Comparte manualmente un post o reel de Instagram en Discord en 1 paso',
+        name: 'restablecer',
+        description: 'Vuelve toda la configuración a los valores originales',
         type: ApplicationCommandOptionType.Subcommand,
         options: [
           {
-            name: 'url',
-            description: 'Enlace al post o reel de Instagram (https://www.instagram.com/...)',
-            type: ApplicationCommandOptionType.String,
+            name: 'confirmar',
+            description: 'Debe ser True para confirmar',
+            type: ApplicationCommandOptionType.Boolean,
             required: true
-          },
-          {
-            name: 'descripcion',
-            description: 'Texto o descripción del post (opcional)',
-            type: ApplicationCommandOptionType.String,
-            required: false
-          },
-          {
-            name: 'adjunto',
-            description: 'Imagen o portada del post desde tu PC o celular',
-            type: ApplicationCommandOptionType.Attachment,
-            required: false
-          },
-          {
-            name: 'imagen',
-            description: 'URL directa de la imagen (si no subes adjunto)',
-            type: ApplicationCommandOptionType.String,
-            required: false
-          },
-          {
-            name: 'cuenta',
-            description: 'Usuario @cuenta de Instagram (opcional)',
-            type: ApplicationCommandOptionType.String,
-            required: false
           }
         ]
-      },
-      {
-        name: 'activar',
-        description: 'Activa las publicaciones automáticas de Instagram',
-        type: ApplicationCommandOptionType.Subcommand
-      },
-      {
-        name: 'pausar',
-        description: 'Pausa temporalmente las publicaciones automáticas de Instagram',
-        type: ApplicationCommandOptionType.Subcommand
       }
     ]
   },
   {
     name: '📢 Publicar como Anuncio',
     type: ApplicationCommandType.Message,
-    default_member_permissions: String(PermissionFlagsBits.ManageMessages)
+    dm_permission: false
   },
   {
     name: '✏️ Editar Anuncio',
     type: ApplicationCommandType.Message,
-    default_member_permissions: String(PermissionFlagsBits.ManageMessages)
+    dm_permission: false
   }
 ];
 

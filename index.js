@@ -27,7 +27,8 @@ const {
   parseToDiscordTimestamp,
   parseScheduleTime,
   autoFormatMarkdown,
-  parseUrlOrButton
+  parseUrlOrButton,
+  DEFAULT_TZ_OFFSET_HOURS
 } = require('./utils/formatting');
 const {
   addScheduled,
@@ -37,15 +38,8 @@ const {
 } = require('./utils/scheduler');
 const keepAlive = require('./keepAlive');
 const { registerAgentWorker } = require('./modules/agentWorker');
-const {
-  getInstagramState,
-  updateInstagramConfig,
-  getWebhookEndpointUrl,
-  publishInstagramPost,
-  checkInstagramUpdates,
-  handleInstagramWebhook,
-  startInstagramWatcher
-} = require('./modules/instagramWatcher');
+const { getGuildSettings, isFeatureEnabled, FEATURES } = require('./utils/settings');
+const { handleConfigInteraction, DEFAULT_STYLE_KEY } = require('./modules/configCommand');
 
 const STYLE_PRESETS = {
   maid: {
@@ -139,14 +133,17 @@ function saveDrafts() {
   }
 }
 
-function getDefaultState() {
+function getDefaultState(guildId = null) {
+  const gs = getGuildSettings(guildId);
+  const preset = STYLE_PRESETS[gs.defaultStyle || DEFAULT_STYLE_KEY] || STYLE_PRESETS[DEFAULT_STYLE_KEY];
   return {
     lang: 'es',
-    targetChannel: config.channels.announcements.hoshizora,
-    mention: '@everyone',
-    color: config.colors.stellar || config.colors.primary,
-    themeName: '✦ Violeta Estelar',
-    type: 'promotional',
+    guildId,
+    targetChannel: gs.announcementChannel || config.channels.announcements.hoshizora,
+    mention: gs.defaultMention,
+    color: preset.color,
+    themeName: preset.themeName,
+    type: preset.type,
     title: '',
     description: '',
     image: null,
@@ -173,11 +170,35 @@ function resetDraftContent(state) {
   state.templateName = 'Ninguna';
 }
 
-function getUserState(userId) {
+function getUserState(userId, guildId = null) {
   if (!userState.has(userId)) {
-    userState.set(userId, getDefaultState());
+    userState.set(userId, getDefaultState(guildId));
   }
-  return userState.get(userId);
+  const state = userState.get(userId);
+  if (guildId) state.guildId = guildId;
+  return state;
+}
+
+function getTzOffset(guildId) {
+  const tz = getGuildSettings(guildId).tzOffset;
+  return tz ?? DEFAULT_TZ_OFFSET_HOURS;
+}
+
+function formatTzLabel(offset) {
+  return `UTC${offset >= 0 ? '+' : ''}${offset}`;
+}
+
+// Responde con aviso si la función está desactivada en /config. Devuelve true si se bloqueó.
+async function blockIfDisabled(interaction, feature) {
+  if (isFeatureEnabled(interaction.guildId, feature)) return false;
+  const label = FEATURES[feature]?.label || feature;
+  const payload = {
+    content: `🔒 **${label}** está desactivado en este servidor. Un admin puede activarlo con \`/config funciones\` o \`/config ver\`.`,
+    flags: [MessageFlags.Ephemeral]
+  };
+  if (interaction.deferred || interaction.replied) await interaction.followUp(payload);
+  else await interaction.reply(payload);
+  return true;
 }
 
 function buildEmbed(data, lang = 'es') {
@@ -187,7 +208,7 @@ function buildEmbed(data, lang = 'es') {
     image: data.image,
     thumbnail: data.thumbnail,
     url: data.url,
-    footer: data.footer,
+    footer: data.footer || (data.guildId ? getGuildSettings(data.guildId).footerText : null),
     fields: data.fields || [],
     color: data.color,
     botIcon: data.botIcon || getBotIcon(),
@@ -200,8 +221,21 @@ function buildEmbed(data, lang = 'es') {
   return embedBuilder.createAnnouncement(o);
 }
 
+function getMemberRoleIds(member) {
+  if (!member) return [];
+  if (Array.isArray(member.roles)) return member.roles; // APIInteractionGuildMember
+  if (member.roles?.cache) return [...member.roles.cache.keys()];
+  return [];
+}
+
 function canUseAnnouncements(interaction) {
-  if (interaction.channelId === config.channels.command) return true;
+  const gs = getGuildSettings(interaction.guildId);
+  const commandChannel = gs.commandChannel || config.channels.command;
+  if (interaction.channelId === commandChannel) return true;
+  if (gs.staffRoles.length > 0) {
+    const memberRoles = getMemberRoleIds(interaction.member);
+    if (memberRoles.some(id => gs.staffRoles.includes(id))) return true;
+  }
   if (!interaction.memberPermissions) return false;
   return (
     interaction.memberPermissions.has(PermissionFlagsBits.Administrator) ||
@@ -211,8 +245,10 @@ function canUseAnnouncements(interaction) {
 }
 
 function resolveDefaultChannelId(guild, fallbackChannelId) {
-  if (!guild) return config.channels.announcements.hoshizora || fallbackChannelId;
+  const configured = getGuildSettings(guild?.id).announcementChannel;
+  if (!guild) return configured || config.channels.announcements.hoshizora || fallbackChannelId;
   const candidates = [
+    configured,
     config.channels.announcements.hoshizora,
     config.channels.announcements.general,
     fallbackChannelId
@@ -359,7 +395,8 @@ function buildDashboardComponents(state, lang = 'es', guild = null) {
   const buttonsRow = new ActionRowBuilder().addComponents(
     new ButtonBuilder().setCustomId('db_btn_redact').setLabel('📝 Escribir').setStyle(ButtonStyle.Primary),
     new ButtonBuilder().setCustomId('db_btn_send').setLabel('📤 Publicar').setStyle(ButtonStyle.Success),
-    new ButtonBuilder().setCustomId('db_btn_schedule').setLabel('⏰ Programar').setStyle(ButtonStyle.Secondary),
+    new ButtonBuilder().setCustomId('db_btn_schedule').setLabel('⏰ Programar').setStyle(ButtonStyle.Secondary)
+      .setDisabled(Boolean(guild) && !isFeatureEnabled(guild.id, 'scheduling')),
     new ButtonBuilder().setCustomId('db_btn_format').setLabel('✨ Más Opciones').setStyle(ButtonStyle.Secondary),
     new ButtonBuilder().setCustomId('db_btn_cancel').setLabel('❌ Cerrar').setStyle(ButtonStyle.Danger)
   );
@@ -576,9 +613,8 @@ function buildToolsView(state) {
 function registerHandlers() {
   client.once(Events.ClientReady, async c => {
     console.log(`✅ Bot listo! Conectado como ${c.user.tag}`);
-    c.user.setActivity('📢 /hz · /anuncio · /instagram', { type: ActivityType.Watching });
+    c.user.setActivity('📢 /hz · /anuncio', { type: ActivityType.Watching });
     loadDrafts();
-    startInstagramWatcher(client);
 
     startScheduler(async (job) => {
       const guild = client.guilds.cache.get(job.guildId) || null;
@@ -594,7 +630,7 @@ function registerHandlers() {
       const { REST, Routes } = require('discord.js');
       const rest = new REST({ version: '10' }).setToken(config.token);
         await rest.put(Routes.applicationCommands(config.clientId), { body: commands });
-        console.log('✅ Comandos registrados (/hz, /anuncio, /anuncios-programados, /instagram y menús)!');
+        console.log('✅ Comandos registrados (/hz, /anuncio, /anuncios-programados, /config y menús)!');
     } catch (error) {
       console.error('Error comandos:', error.message);
     }
@@ -602,13 +638,17 @@ function registerHandlers() {
 
   client.on(Events.InteractionCreate, async interaction => {
     try {
-      // 0. Message Context Menu: "📢 Publicar como Anuncio"
+      // 0. /config y sus botones (configuración en vivo)
+      if (await handleConfigInteraction(interaction, { stylePresets: STYLE_PRESETS })) return;
+
+      // 0.1 Message Context Menu: "📢 Publicar como Anuncio"
       if (interaction.isMessageContextMenuCommand() && interaction.commandName === '📢 Publicar como Anuncio') {
+        if (await blockIfDisabled(interaction, 'contextMenus')) return;
         if (!canUseAnnouncements(interaction)) {
           return interaction.reply({ content: '❌ No tienes permisos para publicar anuncios.', flags: [MessageFlags.Ephemeral] });
         }
         const msg = interaction.targetMessage;
-        const state = getUserState(interaction.user.id);
+        const state = getUserState(interaction.user.id, interaction.guildId);
         const rawText = (msg.content || '').trim();
         const lines = rawText.split(/\r?\n/);
 
@@ -644,6 +684,7 @@ function registerHandlers() {
 
       // 0.5 Message Context Menu: "✏️ Editar Anuncio"
       if (interaction.isMessageContextMenuCommand() && interaction.commandName === '✏️ Editar Anuncio') {
+        if (await blockIfDisabled(interaction, 'contextMenus')) return;
         if (!canUseAnnouncements(interaction)) {
           return interaction.reply({ content: '❌ No tienes permisos para editar anuncios.', flags: [MessageFlags.Ephemeral] });
         }
@@ -703,13 +744,15 @@ function registerHandlers() {
 
       // 1. Slash command /hz
       if (interaction.isChatInputCommand() && interaction.commandName === 'hz') {
+        if (await blockIfDisabled(interaction, 'panel')) return;
         if (!canUseAnnouncements(interaction)) {
+          const cmdChannel = getGuildSettings(interaction.guildId).commandChannel || config.channels.command;
           return interaction.reply({
-            content: `❌ Necesitas permisos de Staff/Admin o usar este comando en <#${config.channels.command}>`,
+            content: `❌ Necesitas permisos de Staff/Admin o usar este comando en <#${cmdChannel}>`,
             flags: [MessageFlags.Ephemeral]
           });
         }
-        const state = getUserState(interaction.user.id);
+        const state = getUserState(interaction.user.id, interaction.guildId);
         if (interaction.guild && !interaction.guild.channels.cache.has(state.targetChannel)) {
           state.targetChannel = resolveDefaultChannelId(interaction.guild, interaction.channelId);
         }
@@ -722,6 +765,7 @@ function registerHandlers() {
 
       // 1.2 Slash command /anuncio
       if (interaction.isChatInputCommand() && interaction.commandName === 'anuncio') {
+        if (await blockIfDisabled(interaction, 'quickAnnounce')) return;
         if (!canUseAnnouncements(interaction)) {
           return interaction.reply({
             content: '❌ No tienes permisos para publicar anuncios.',
@@ -735,7 +779,8 @@ function registerHandlers() {
         const canalOpt = interaction.options.getChannel('canal');
         const mencionOpt = interaction.options.getString('mencion');
         const rolOpt = interaction.options.getRole('rol');
-        const tipoOpt = interaction.options.getString('tipo') || 'promotional';
+        const guildDefaults = getDefaultState(interaction.guildId);
+        const tipoOpt = interaction.options.getString('tipo') || guildDefaults.type;
         const temaOpt = interaction.options.getString('tema');
         const adjuntoOpt = interaction.options.getAttachment('adjunto');
         const imagenOpt = interaction.options.getString('imagen');
@@ -756,12 +801,13 @@ function registerHandlers() {
 
         const themeColor = temaOpt && config.themes[temaOpt]
           ? config.themes[temaOpt].hex
-          : config.colors.stellar;
+          : guildDefaults.color;
 
         const imageUrl = adjuntoOpt?.url || (imagenOpt ? imagenOpt.trim() : null);
 
         const payloadState = {
           lang: 'es',
+          guildId: interaction.guildId,
           type: tipoOpt,
           title: titulo,
           description: mensaje,
@@ -777,7 +823,10 @@ function registerHandlers() {
         };
 
         if (programarOpt) {
-          const parsed = parseScheduleTime(programarOpt);
+          if (!isFeatureEnabled(interaction.guildId, 'scheduling')) {
+            return interaction.editReply({ content: '🔒 La programación de anuncios está desactivada (`/config funciones`). Publica sin `programar` o pídele a un admin que la active.' });
+          }
+          const parsed = parseScheduleTime(programarOpt, Date.now(), getTzOffset(interaction.guildId));
           if (!parsed.ok) {
             return interaction.editReply({ content: `❌ ${parsed.error}` });
           }
@@ -843,210 +892,9 @@ function registerHandlers() {
         }
       }
 
-      // 1.4 Slash command /instagram
-      if (interaction.isChatInputCommand() && interaction.commandName === 'instagram') {
-        if (!canUseAnnouncements(interaction)) {
-          return interaction.reply({ content: '❌ No tienes permisos para gestionar Instagram.', flags: [MessageFlags.Ephemeral] });
-        }
-
-        const sub = interaction.options.getSubcommand();
-
-        if (sub === 'configurar') {
-          const canalOpt = interaction.options.getChannel('canal', true);
-          const cuentaOpt = interaction.options.getString('cuenta');
-          const mencionOpt = interaction.options.getString('mencion');
-          const rolOpt = interaction.options.getRole('rol');
-          const rssOpt = interaction.options.getString('rss_url');
-          const mensajeOpt = interaction.options.getString('mensaje');
-
-          const patch = {
-            enabled: true,
-            channelId: canalOpt.id
-          };
-          if (cuentaOpt !== null) patch.username = cuentaOpt;
-          if (rolOpt) {
-            patch.mention = `<@&${rolOpt.id}>`;
-          } else if (mencionOpt === 'everyone') {
-            patch.mention = '@everyone';
-          } else if (mencionOpt === 'here') {
-            patch.mention = '@here';
-          } else if (mencionOpt === 'none') {
-            patch.mention = null;
-          }
-          if (rssOpt !== null) {
-            const trimmedRss = rssOpt.trim();
-            if (trimmedRss && !isValidHttpUrl(trimmedRss)) {
-              return interaction.reply({
-                content: '❌ La URL del feed RSS debe empezar con `https://` o `http://`.',
-                flags: [MessageFlags.Ephemeral]
-              });
-            }
-            patch.rssUrl = trimmedRss;
-          }
-          if (mensajeOpt !== null) {
-            patch.header = mensajeOpt.trim();
-          }
-
-          const updated = updateInstagramConfig(patch);
-          const fuente = process.env.INSTAGRAM_ACCESS_TOKEN
-            ? '🔑 Graph API oficial'
-            : (isValidHttpUrl(updated.rssUrl) ? '📡 Feed RSS automático' : '🪝 Webhook (Make.com / IFTTT / Zapier)');
-
-          return interaction.reply({
-            content:
-              `✅ **Instagram configurado correctamente:**\n` +
-              `• **Canal:** <#${updated.channelId}>\n` +
-              `• **Cuenta:** ${updated.username ? `@${updated.username}` : 'Sin especificar'}\n` +
-              `• **Mención:** ${updated.mention || 'Sin mención'}\n` +
-              `• **Fuente:** ${fuente}\n\n` +
-              `Usa \`/instagram estado\` para ver tu URL privada del Webhook o \`/instagram probar\` para enviar una prueba.`,
-            flags: [MessageFlags.Ephemeral]
-          });
-        }
-
-        if (sub === 'estado') {
-          const st = getInstagramState();
-          const webhookUrl = getWebhookEndpointUrl(st);
-          const hasGraph = Boolean((process.env.INSTAGRAM_ACCESS_TOKEN || '').trim());
-          const hasRss = isValidHttpUrl(st.rssUrl);
-          const sourceLabel = hasGraph
-            ? '🔑 Instagram Graph API + Webhook'
-            : (hasRss ? `📡 Feed RSS (${st.pollMinutes} min) + Webhook` : '🪝 Webhook (Make.com / IFTTT / Zapier)');
-
-          const lastCheckText = st.lastCheckAt
-            ? `<t:${Math.floor(Date.parse(st.lastCheckAt) / 1000)}:R>`
-            : 'Aún no';
-          const lastPostText = st.lastPostUrl
-            ? `[Último post](${st.lastPostUrl})`
-            : 'Ninguno aún';
-
-          const cuentaDisplay = st.username
-            ? `[@${st.username}](https://www.instagram.com/${st.username}/)`
-            : '—';
-
-          const statusEmbed = new EmbedBuilder()
-            .setColor('#E1306C')
-            .setTitle('📸 Integración Instagram → Discord')
-            .setDescription(
-              `**Webhook URL (para Make.com / IFTTT / Zapier):**\n` +
-              `\`\`\`\n${webhookUrl}\n\`\`\`\n` +
-              `**JSON de ejemplo (POST):**\n` +
-              `\`\`\`json\n{"username":"${st.username || 'hoshizoramaid'}","url":"https://www.instagram.com/p/Ejemplo/","caption":"¡Nuevo post!","image_url":"https://..."}\n\`\`\``
-            )
-            .addFields(
-              { name: 'Estado', value: st.enabled ? '🟢 Activo' : '⏸️ Pausado', inline: true },
-              { name: 'Canal Destino', value: st.channelId ? `<#${st.channelId}>` : 'Sin canal', inline: true },
-              { name: 'Cuenta / Ping', value: `${cuentaDisplay} · ${st.mention || 'Sin ping'}`, inline: true },
-              { name: 'Fuente Activa', value: sourceLabel, inline: true },
-              { name: 'Publicados', value: `${st.totalPublished || 0}`, inline: true },
-              { name: 'Última Revisión', value: `${lastCheckText} · ${lastPostText}`, inline: true }
-            )
-            .setFooter({ text: '✦ Usa /instagram probar para validar el envío al canal' })
-            .setTimestamp();
-
-          if (st.lastError) {
-            statusEmbed.addFields({ name: '⚠️ Último Error', value: String(st.lastError).slice(0, 1000), inline: false });
-          }
-
-          return interaction.reply({ embeds: [statusEmbed], flags: [MessageFlags.Ephemeral] });
-        }
-
-        if (sub === 'probar') {
-          await interaction.deferReply({ flags: [MessageFlags.Ephemeral] });
-          const st = getInstagramState();
-          const handle = st.username || config.instagram?.username || 'hoshizoramaid';
-          const samplePost = {
-            id: `test_${Date.now()}`,
-            url: `https://www.instagram.com/${handle}/`,
-            caption:
-              '✨ **Publicación de prueba desde Instagram**\n' +
-              'Si ves este anuncio con su imagen y el botón de enlace abajo, tu canal está listo para recibir publicaciones automáticas.',
-            imageUrl: getBotIcon() || '',
-            username: handle,
-            mediaType: 'IMAGE',
-            publishedAt: new Date().toISOString()
-          };
-          const res = await publishInstagramPost(client, samplePost, { isTest: true, skipDedupe: true });
-          if (!res.ok) {
-            return interaction.editReply({ content: res.error });
-          }
-          return interaction.editReply({
-            content: `✅ ¡Anuncio de prueba de Instagram enviado a <#${res.channel.id}>! ([Ver mensaje](${res.sentMessage.url}))`
-          });
-        }
-
-        if (sub === 'comprobar') {
-          await interaction.deferReply({ flags: [MessageFlags.Ephemeral] });
-          const publishLatest = Boolean(interaction.options.getBoolean('publicar_ultimo'));
-          const res = await checkInstagramUpdates(client, { force: true, publishLatest });
-          if (res.reason === 'no_source') {
-            return interaction.editReply({
-              content:
-                'ℹ️ Ahora mismo estás en modo **Webhook directo** (Make.com / IFTTT / Zapier), que publica al instante cuando subes algo a Instagram.\n' +
-                'Si prefieres revisión automática por feed, agrega tu `rss_url` con `/instagram configurar`.'
-            });
-          }
-          if (!res.ok) {
-            return interaction.editReply({ content: `❌ Error al revisar Instagram: ${res.error || res.reason}` });
-          }
-          if (res.seeded && res.published === 0) {
-            return interaction.editReply({
-              content: `✅ Feed sincronizado (${res.fetched} posts detectados). Las **próximas** publicaciones nuevas se anunciarán solas. (Usa \`publicar_ultimo: True\` si quieres anunciar la más reciente ahora).`
-            });
-          }
-          return interaction.editReply({
-            content: res.published > 0
-              ? `✅ Se publicaron **${res.published}** anuncio(s) nuevos de Instagram.`
-              : `✅ Revisión completada (${res.fetched} posts revisados). No había publicaciones nuevas pendientes.`
-          });
-        }
-
-        if (sub === 'publicar') {
-          await interaction.deferReply({ flags: [MessageFlags.Ephemeral] });
-          const postUrl = interaction.options.getString('url', true).trim();
-          if (!isValidHttpUrl(postUrl)) {
-            return interaction.editReply({ content: '❌ El enlace debe empezar por `https://` (ej: `https://www.instagram.com/p/...`).' });
-          }
-          const st = getInstagramState();
-          const descripcion = (interaction.options.getString('descripcion') || '').replace(/\\n/g, '\n').trim();
-          const adjunto = interaction.options.getAttachment('adjunto');
-          const imagenOpt = interaction.options.getString('imagen');
-          const cuentaOpt = interaction.options.getString('cuenta');
-
-          const post = {
-            id: postUrl,
-            url: postUrl,
-            caption: descripcion,
-            imageUrl: adjunto?.url || (isValidHttpUrl(imagenOpt) ? imagenOpt.trim() : ''),
-            username: cuentaOpt || st.username,
-            mediaType: /\/reel\//i.test(postUrl) ? 'REEL' : 'IMAGE',
-            publishedAt: new Date().toISOString()
-          };
-
-          const res = await publishInstagramPost(client, post, { skipDedupe: true });
-          if (!res.ok) {
-            return interaction.editReply({ content: res.error });
-          }
-          return interaction.editReply({
-            content: `✅ ¡Publicación de Instagram anunciada en <#${res.channel.id}>! ([Ver mensaje](${res.sentMessage.url}))`
-          });
-        }
-
-        if (sub === 'activar' || sub === 'pausar') {
-          const enabled = sub === 'activar';
-          updateInstagramConfig({ enabled });
-          return interaction.reply({
-            content: enabled
-              ? '🟢 Anuncios automáticos de Instagram **activados**.'
-              : '⏸️ Anuncios automáticos de Instagram **pausados**.',
-            flags: [MessageFlags.Ephemeral]
-          });
-        }
-      }
-
       // 1.5 Type Change (legacy compatibility)
       if (interaction.isStringSelectMenu() && interaction.customId === 'db_type') {
-        const state = getUserState(interaction.user.id);
+        const state = getUserState(interaction.user.id, interaction.guildId);
         state.type = interaction.values[0];
         saveDrafts();
         return interaction.update({
@@ -1057,7 +905,7 @@ function registerHandlers() {
 
       // 1.6 Unified Style + Color Change
       if (interaction.isStringSelectMenu() && interaction.customId === 'db_style') {
-        const state = getUserState(interaction.user.id);
+        const state = getUserState(interaction.user.id, interaction.guildId);
         const val = interaction.values[0];
 
         if (val === 'custom_hex') {
@@ -1082,7 +930,7 @@ function registerHandlers() {
 
       // 3. Channel Change
       if ((interaction.isChannelSelectMenu() || interaction.isStringSelectMenu()) && interaction.customId === 'db_channel') {
-        const state = getUserState(interaction.user.id);
+        const state = getUserState(interaction.user.id, interaction.guildId);
         state.targetChannel = interaction.values[0];
         saveDrafts();
         return interaction.update({
@@ -1093,7 +941,7 @@ function registerHandlers() {
 
       // 4. Mention Change
       if (interaction.isStringSelectMenu() && interaction.customId === 'db_mention') {
-        const state = getUserState(interaction.user.id);
+        const state = getUserState(interaction.user.id, interaction.guildId);
         const val = interaction.values[0];
 
         if (val === 'everyone') state.mention = '@everyone';
@@ -1133,7 +981,7 @@ function registerHandlers() {
 
       // Role Selection (native RoleSelectMenu or legacy StringSelectMenu)
       if ((interaction.isRoleSelectMenu() || interaction.isStringSelectMenu()) && interaction.customId === 'db_role_select') {
-        const state = getUserState(interaction.user.id);
+        const state = getUserState(interaction.user.id, interaction.guildId);
         const val = interaction.values[0];
 
         if (val === 'search_role') {
@@ -1154,7 +1002,7 @@ function registerHandlers() {
       // Role search modal submit
       if (interaction.isModalSubmit() && interaction.customId === 'db_modal_search_role') {
         await interaction.deferUpdate();
-        const state = getUserState(interaction.user.id);
+        const state = getUserState(interaction.user.id, interaction.guildId);
         const query = interaction.fields.getTextInputValue('q').trim().toLowerCase();
 
         if (interaction.guild) {
@@ -1173,7 +1021,7 @@ function registerHandlers() {
 
       // 5. Theme / Color Change
       if (interaction.isStringSelectMenu() && interaction.customId === 'db_theme') {
-        const state = getUserState(interaction.user.id);
+        const state = getUserState(interaction.user.id, interaction.guildId);
         const val = interaction.values[0];
 
         if (val === 'custom_hex') {
@@ -1198,7 +1046,7 @@ function registerHandlers() {
 
       // HEX Modal submit
       if (interaction.isModalSubmit() && interaction.customId === 'db_modal_hex') {
-        const state = getUserState(interaction.user.id);
+        const state = getUserState(interaction.user.id, interaction.guildId);
         let hex = interaction.fields.getTextInputValue('hex').trim();
         if (!hex.startsWith('#')) hex = '#' + hex;
 
@@ -1216,7 +1064,7 @@ function registerHandlers() {
 
       // 6. Template Change
       if (interaction.isStringSelectMenu() && interaction.customId === 'db_template') {
-        const state = getUserState(interaction.user.id);
+        const state = getUserState(interaction.user.id, interaction.guildId);
         const val = interaction.values[0];
         const tmpl = config.templates[val];
 
@@ -1240,19 +1088,19 @@ function registerHandlers() {
 
       // 7. Redact Content Button
       if (interaction.isButton() && interaction.customId === 'db_btn_redact') {
-        const state = getUserState(interaction.user.id);
+        const state = getUserState(interaction.user.id, interaction.guildId);
         return interaction.showModal(buildContentModal(state));
       }
 
       // 7.5 Templates & Format Button
       if (interaction.isButton() && interaction.customId === 'db_btn_format') {
-        const state = getUserState(interaction.user.id);
+        const state = getUserState(interaction.user.id, interaction.guildId);
         return interaction.update({ content: null, ...buildToolsView(state) });
       }
 
       // Auto Format Button
       if (interaction.isButton() && interaction.customId === 'db_btn_auto_format') {
-        const state = getUserState(interaction.user.id);
+        const state = getUserState(interaction.user.id, interaction.guildId);
         if (state.description) state.description = autoFormatMarkdown(state.description);
         if (state.title) state.title = autoFormatMarkdown(state.title);
         saveDrafts();
@@ -1266,7 +1114,7 @@ function registerHandlers() {
 
       // Clear Draft Button
       if (interaction.isButton() && interaction.customId === 'db_btn_clear_draft') {
-        const state = getUserState(interaction.user.id);
+        const state = getUserState(interaction.user.id, interaction.guildId);
         resetDraftContent(state);
         saveDrafts();
         return interaction.update({
@@ -1278,14 +1126,15 @@ function registerHandlers() {
 
       // Schedule Button -> Modal
       if (interaction.isButton() && interaction.customId === 'db_btn_schedule') {
-        const state = getUserState(interaction.user.id);
+        if (await blockIfDisabled(interaction, 'scheduling')) return;
+        const state = getUserState(interaction.user.id, interaction.guildId);
         if (!state.title || !state.description) {
           return interaction.showModal(buildContentModal(state));
         }
         const modal = new ModalBuilder().setCustomId('db_modal_schedule').setTitle('Programar Anuncio');
         const whenInput = new TextInputBuilder()
           .setCustomId('when')
-          .setLabel('¿Cuándo enviarlo? (Hora Perú/Colombia UTC-5)')
+          .setLabel(`¿Cuándo enviarlo? (Hora ${formatTzLabel(getTzOffset(interaction.guildId))})`)
           .setPlaceholder('Ej: 15m, 2h, 20:30 o 05/12/2026 20:00')
           .setStyle(TextInputStyle.Short)
           .setRequired(true);
@@ -1295,9 +1144,10 @@ function registerHandlers() {
 
       // Schedule Modal Submit
       if (interaction.isModalSubmit() && interaction.customId === 'db_modal_schedule') {
-        const state = getUserState(interaction.user.id);
+        if (await blockIfDisabled(interaction, 'scheduling')) return;
+        const state = getUserState(interaction.user.id, interaction.guildId);
         const whenRaw = interaction.fields.getTextInputValue('when').trim();
-        const parsed = parseScheduleTime(whenRaw);
+        const parsed = parseScheduleTime(whenRaw, Date.now(), getTzOffset(interaction.guildId));
         if (!parsed.ok) {
           return interaction.reply({ content: `❌ ${parsed.error}`, flags: [MessageFlags.Ephemeral] });
         }
@@ -1333,7 +1183,7 @@ function registerHandlers() {
 
       // Content Modal Submit
       if (interaction.isModalSubmit() && interaction.customId === 'db_modal_content') {
-        const state = getUserState(interaction.user.id);
+        const state = getUserState(interaction.user.id, interaction.guildId);
         state.title = interaction.fields.getTextInputValue('t');
         state.description = interaction.fields.getTextInputValue('d');
         state.image = (interaction.fields.getTextInputValue('img') || '').trim() || null;
@@ -1349,26 +1199,26 @@ function registerHandlers() {
 
       // 8. Extra Fields + Button Modal
       if (interaction.isButton() && interaction.customId === 'db_btn_fields') {
-        const state = getUserState(interaction.user.id);
+        const state = getUserState(interaction.user.id, interaction.guildId);
         return interaction.showModal(buildFieldsModal(state));
       }
 
       // Extra Fields Modal Submit
       if (interaction.isModalSubmit() && interaction.customId === 'db_modal_fields') {
-        const state = getUserState(interaction.user.id);
+        const state = getUserState(interaction.user.id, interaction.guildId);
         const fields = [];
 
         const f1_t = interaction.fields.getTextInputValue('f1_t').trim();
         let f1_v = interaction.fields.getTextInputValue('f1_v').trim();
         if (f1_t && f1_v) {
-          f1_v = parseToDiscordTimestamp(f1_v);
+          f1_v = parseToDiscordTimestamp(f1_v, getTzOffset(interaction.guildId));
           fields.push({ name: f1_t, value: f1_v, inline: true });
         }
 
         const f2_t = interaction.fields.getTextInputValue('f2_t').trim();
         let f2_v = interaction.fields.getTextInputValue('f2_v').trim();
         if (f2_t && f2_v) {
-          f2_v = parseToDiscordTimestamp(f2_v);
+          f2_v = parseToDiscordTimestamp(f2_v, getTzOffset(interaction.guildId));
           fields.push({ name: f2_t, value: f2_v, inline: true });
         }
 
@@ -1387,7 +1237,7 @@ function registerHandlers() {
 
       // 9. Send Announcement Button
       if (interaction.isButton() && interaction.customId === 'db_btn_send') {
-        const state = getUserState(interaction.user.id);
+        const state = getUserState(interaction.user.id, interaction.guildId);
         if (!state.title || !state.description) {
           return interaction.showModal(buildContentModal(state));
         }
@@ -1429,7 +1279,7 @@ function registerHandlers() {
 
       // 9.5 Return to Dashboard Button
       if (interaction.isButton() && interaction.customId === 'db_btn_return') {
-        const state = getUserState(interaction.user.id);
+        const state = getUserState(interaction.user.id, interaction.guildId);
         return interaction.update({
           content: null,
           embeds: getDashboardEmbeds(state, state.lang),
@@ -1477,9 +1327,7 @@ function startBot() {
 
   client.on(Events.Error, error => console.error('Error cliente:', error.message));
 
-  keepAlive({
-    onInstagramWebhook: (req, res) => handleInstagramWebhook(req, res, client)
-  });
+  keepAlive();
   client.login(config.token);
 }
 
@@ -1495,5 +1343,7 @@ module.exports = {
   buildEmbed,
   getDefaultState,
   getUserState,
+  canUseAnnouncements,
+  STYLE_PRESETS,
   resetDraftContent
 };

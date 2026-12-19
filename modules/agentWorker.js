@@ -8,6 +8,7 @@
 //             lógica de mención (con toggle temporal de mentionable).
 
 const config = require('../config');
+const { isFeatureEnabled, getGuildSettings } = require('../utils/settings');
 
 const PROTOCOLO = 'CHRISTEND-AGENT v1';
 
@@ -76,13 +77,17 @@ function registerAgentWorker(client, buildEmbedFn) {
     return confirmar('error', `Tarea desconocida para Hoshizora: ${orden.tarea}`);
   }
 
+  if (!isFeatureEnabled(message.guildId, 'agentWorker')) {
+    return confirmar('error', 'Las órdenes de Christend están desactivadas en este servidor (/config funciones).');
+  }
+
   const p = orden.payload || {};
   if (!p.titulo || !p.descripcion) {
     return confirmar('error', 'Faltan "titulo" y "descripcion" en el payload.');
   }
 
   // Resolver canal destino (payload.canal_id o el canal general por defecto)
-  const canalId = p.canal_id || config.channels.announcements.general;
+  const canalId = p.canal_id || getGuildSettings(message.guildId).announcementChannel || config.channels.announcements.general;
   let canal = null;
   if (canalId) {
     canal = client.channels.cache.get(canalId);
@@ -102,6 +107,7 @@ function registerAgentWorker(client, buildEmbedFn) {
 
   // Construir el estado compatible con buildEmbed() de index.js
   const state = {
+    guildId: message.guildId,
     title: String(p.titulo).slice(0, 256),
     description: String(p.descripcion).slice(0, 4000),
     type: ['event', 'news', 'special', 'promotional'].includes(p.tipo) ? p.tipo : 'announcement',

@@ -1,7 +1,7 @@
 const http = require('http');
 const https = require('https');
 
-function keepAlive(options = {}) {
+function keepAlive() {
   const port = process.env.PORT || 3000;
 
   const server = http.createServer((req, res) => {
@@ -11,22 +11,6 @@ function keepAlive(options = {}) {
       pathname = urlObj.pathname;
     } catch {
       pathname = '/';
-    }
-
-    if (req.method === 'POST' && pathname === '/webhook/instagram') {
-      if (typeof options.onInstagramWebhook === 'function') {
-        Promise.resolve(options.onInstagramWebhook(req, res)).catch(err => {
-          console.error('[Webhook Instagram] Error interno:', err);
-          if (!res.writableEnded) {
-            res.writeHead(500, { 'Content-Type': 'application/json; charset=utf-8' });
-            res.end(JSON.stringify({ ok: false, error: 'Error interno en webhook' }));
-          }
-        });
-      } else {
-        res.writeHead(503, { 'Content-Type': 'application/json; charset=utf-8' });
-        res.end(JSON.stringify({ ok: false, error: 'Webhook handler no inicializado' }));
-      }
-      return;
     }
 
     if (req.method === 'GET' && pathname === '/health') {

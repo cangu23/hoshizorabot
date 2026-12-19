@@ -73,6 +73,23 @@ npm start
 
 All announcements are sent to channel: `1544419408829612042`
 
+## Live Configuration (`/config`)
+
+Admins (**Manage Server**) can change the bot from Discord without touching code. Settings are per server and saved in `data/settings.json`.
+
+| Command | What it does |
+|---------|--------------|
+| `/config ver` | Shows current settings + buttons to turn features on/off |
+| `/config canales` | Default announcement channel and/or command channel |
+| `/config staff` | Add/remove roles allowed to use `/hz`, `/anuncio`, etc. |
+| `/config predeterminados` | Default mention, style/color, footer and UTC offset |
+| `/config funciones` | Enable/disable: panel `/hz`, `/anuncio`, scheduling, context menus, Christend orders |
+| `/config restablecer` | Reset to defaults |
+
+> Announcement commands are visible to everyone; the bot checks access (staff roles, command channel, or Manage Messages). To hide them from regular members, use **Server Settings → Integrations → Hoshizora Maid**.
+>
+> ⚠️ On hosts with an ephemeral disk (Render free), `data/settings.json` resets on redeploy.
+
 ## Customization
 
 Edit `config.js` to customize:

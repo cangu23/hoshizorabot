@@ -4,13 +4,21 @@ const os = require('node:os');
 const fs = require('node:fs');
 const path = require('node:path');
 
+// Aísla la configuración en vivo de los tests (nunca toca data/settings.json real)
+const TEST_SETTINGS_FILE = path.join(os.tmpdir(), `hz-settings-test-${process.pid}-${Date.now()}.json`);
+process.env.HZ_SETTINGS_FILE = TEST_SETTINGS_FILE;
+process.on('exit', () => {
+  try { fs.unlinkSync(TEST_SETTINGS_FILE); } catch {}
+});
+
 const {
   buildContentModal,
   buildFieldsModal,
   buildEditMessageModal,
   buildDashboardComponents,
   buildEmbed,
-  getDefaultState
+  getDefaultState,
+  canUseAnnouncements
 } = require('../index');
 const embedBuilder = require('../utils/embedBuilder');
 const {
@@ -22,16 +30,6 @@ const {
 } = require('../utils/formatting');
 const scheduler = require('../utils/scheduler');
 const { commands } = require('../deploy-commands');
-const {
-  getDefaultInstagramState,
-  loadInstagramState,
-  parseInstagramFeedXml,
-  normalizeWebhookPost,
-  buildInstagramAnnouncement,
-  handleInstagramWebhook
-} = require('../modules/instagramWatcher');
-const config = require('../config');
-const { EventEmitter } = require('events');
 
 test('Discord modals never exceed 5 ActionRows', () => {
   const state = {
@@ -193,170 +191,216 @@ function assertOptionsOrdering(options, ctx) {
   }
 }
 
-test('Slash commands schema places required options before optional options and registers /instagram', () => {
+test('Slash commands schema places required options before optional options', () => {
   const names = commands.map(c => c.name);
   assert.equal(new Set(names).size, names.length);
-  assert.ok(names.includes('instagram'));
-
-  const igCmd = commands.find(c => c.name === 'instagram');
-  const igSubs = igCmd.options.map(o => o.name);
-  assert.deepEqual(igSubs, ['configurar', 'estado', 'probar', 'comprobar', 'publicar', 'activar', 'pausar']);
+  assert.ok(!names.includes('instagram'));
+  assert.ok(names.includes('hz'));
+  assert.ok(names.includes('anuncio'));
+  assert.ok(names.includes('anuncios-programados'));
 
   for (const cmd of commands) {
     assertOptionsOrdering(cmd.options, `/${cmd.name}`);
   }
 });
 
-test('Instagram parser supports RSS 2.0 and Atom with Reel detection', () => {
-  const rssXml = `<?xml version="1.0" encoding="UTF-8"?>
-  <rss version="2.0" xmlns:media="http://search.yahoo.com/mrss/">
-    <channel>
-      <item>
-        <guid>ig_post_1</guid>
-        <link>https://www.instagram.com/p/ABC123/</link>
-        <description><![CDATA[Hola &amp; bienvenidos<br/>al Gremio!]]></description>
-        <media:content url="https://cdn.example.com/photo.jpg" medium="image" />
-        <pubDate>Sun, 13 Dec 2026 12:00:00 GMT</pubDate>
-      </item>
-    </channel>
-  </rss>`;
+// ───────────── Configuración en vivo (/config) ─────────────
 
-  const rssPosts = parseInstagramFeedXml(rssXml, 'gremioestelar');
-  assert.equal(rssPosts.length, 1);
-  assert.equal(rssPosts[0].id, 'ig_post_1');
-  assert.equal(rssPosts[0].url, 'https://www.instagram.com/p/ABC123/');
-  assert.equal(rssPosts[0].caption, 'Hola & bienvenidos\nal Gremio!');
-  assert.equal(rssPosts[0].imageUrl, 'https://cdn.example.com/photo.jpg');
-  assert.equal(rssPosts[0].mediaType, 'IMAGE');
-  assert.equal(rssPosts[0].username, 'gremioestelar');
+const { createSettingsStore, updateGuildSettings, resetGuildSettings, FEATURES } = require('../utils/settings');
+const { buildConfigView, handleConfigInteraction } = require('../modules/configCommand');
+const { PermissionsBitField, PermissionFlagsBits } = require('discord.js');
 
-  const atomXml = `<?xml version="1.0" encoding="UTF-8"?>
-  <feed xmlns="http://www.w3.org/2005/Atom">
-    <entry>
-      <id>ig_reel_9</id>
-      <link href="https://www.instagram.com/reel/XYZ999/" />
-      <author><name>@hoshizora_maid</name></author>
-      <content type="html">&lt;p&gt;Nuevo reel del cafe&lt;/p&gt;&lt;img src="https://cdn.example.com/reel-thumb.jpg" /&gt;</content>
-      <updated>2026-12-13T14:00:00Z</updated>
-    </entry>
-  </feed>`;
-
-  const atomPosts = parseInstagramFeedXml(atomXml);
-  assert.equal(atomPosts.length, 1);
-  assert.equal(atomPosts[0].mediaType, 'REEL');
-  assert.equal(atomPosts[0].username, 'hoshizora_maid');
-  assert.equal(atomPosts[0].imageUrl, 'https://cdn.example.com/reel-thumb.jpg');
-  assert.equal(atomPosts[0].caption, 'Nuevo reel del cafe');
-});
-
-test('Instagram webhook normalizer and embed builder produce expected card + button', () => {
-  const post = normalizeWebhookPost({
-    post_url: 'https://www.instagram.com/reel/R123/',
-    photo_url: 'https://cdn.example.com/cover.png',
-    handle: '@gremioestelar',
-    text: '¡No te pierdas este reel!'
-  });
-
-  assert.equal(post.username, 'gremioestelar');
-  assert.equal(post.mediaType, 'REEL');
-  assert.equal(post.imageUrl, 'https://cdn.example.com/cover.png');
-
-  const { embed, components } = buildInstagramAnnouncement(post, { header: '📸 ¡Nueva publicación en Instagram!' });
-  const json = embed.toJSON();
-  assert.equal(json.color, 0xe1306c);
-  assert.equal(json.title, '🎬 ¡Nuevo Reel en Instagram!');
-  assert.equal(json.author.url, 'https://www.instagram.com/gremioestelar/');
-  assert.equal(json.image.url, 'https://cdn.example.com/cover.png');
-  assert.equal(components.length, 1);
-  const btn = components[0].toJSON().components[0];
-  assert.equal(btn.style, 5);
-  assert.equal(btn.label, '🎬 Ver Reel en Instagram');
-  assert.equal(btn.url, 'https://www.instagram.com/reel/R123/');
-});
-
-test('Instagram webhook handler authenticates secret, publishes, and deduplicates', async () => {
-  const tmpFile = path.join(os.tmpdir(), `hz-ig-test-${Date.now()}.json`);
+test('Settings store: defaults, partial updates, validation, persistence and reset', () => {
+  const file = path.join(os.tmpdir(), `hz-store-${Date.now()}.json`);
   try {
-    const state = loadInstagramState(tmpFile);
-    state.channelId = 'chan_ig_1';
-    state.webhookSecret = 'super-secret-token';
-    state.enabled = true;
-    state.mention = '@everyone';
-    require('../modules/instagramWatcher').saveInstagramState(state, tmpFile);
+    const store = createSettingsStore(file);
+    const def = store.get('g1');
+    assert.equal(def.announcementChannel, null);
+    assert.equal(def.defaultMention, '@everyone');
+    assert.deepEqual(Object.keys(def.features).sort(), Object.keys(FEATURES).sort());
+    assert.ok(Object.values(def.features).every(v => v === true));
 
-    let sentCount = 0;
-    const mockChannel = {
-      id: 'chan_ig_1',
-      isTextBased: () => true,
-      send: async () => {
-        sentCount++;
-        return { url: `https://discord.com/channels/1/chan_ig_1/${sentCount}` };
-      }
-    };
-    const mockClient = {
-      user: { displayAvatarURL: () => 'https://cdn.example.com/bot.png' },
-      channels: { cache: new Map([['chan_ig_1', mockChannel]]) }
-    };
+    store.update('g1', { features: { scheduling: false }, tzOffset: 99, staffRoles: ['1', '1', '2'] });
+    const s = store.get('g1');
+    assert.equal(s.features.scheduling, false);
+    assert.equal(s.features.panel, true, 'otras funciones no se tocan');
+    assert.equal(s.tzOffset, null, 'zona horaria fuera de rango se ignora');
+    assert.deepEqual(s.staffRoles, ['1', '2'], 'roles duplicados se eliminan');
+    assert.equal(store.get('otro').features.scheduling, true, 'la config es por servidor');
 
-    const invokeWebhook = async ({ headers = {}, url = '/webhook/instagram', payload }) => {
-      const req = new EventEmitter();
-      req.method = 'POST';
-      req.url = url;
-      req.headers = headers;
+    // Persistencia: un store nuevo sobre el mismo archivo lee lo guardado
+    assert.equal(createSettingsStore(file).get('g1').features.scheduling, false);
 
-      let statusCode = 0;
-      let rawOut = '';
-      const res = {
-        writableEnded: false,
-        writeHead(code) { statusCode = code; },
-        end(chunk) { rawOut += chunk || ''; this.writableEnded = true; }
-      };
-
-      const promise = handleInstagramWebhook(req, res, mockClient, { filePath: tmpFile });
-      req.emit('data', Buffer.from(JSON.stringify(payload)));
-      req.emit('end');
-      await promise;
-      return { statusCode, json: JSON.parse(rawOut) };
-    };
-
-    const payload = {
-      id: 'post_dedupe_1',
-      url: 'https://www.instagram.com/p/Test1/',
-      caption: 'Hola Instagram',
-      image_url: 'https://cdn.example.com/1.jpg'
-    };
-
-    const unauthorized = await invokeWebhook({
-      headers: { 'x-webhook-secret': 'wrong' },
-      payload
-    });
-    assert.equal(unauthorized.statusCode, 401);
-    assert.equal(sentCount, 0);
-
-    const first = await invokeWebhook({
-      headers: { 'x-webhook-secret': 'super-secret-token' },
-      payload
-    });
-    assert.equal(first.statusCode, 200);
-    assert.equal(first.json.ok, true);
-    assert.equal(first.json.duplicate, false);
-    assert.equal(sentCount, 1);
-
-    const second = await invokeWebhook({
-      url: '/webhook/instagram?secret=super-secret-token',
-      payload
-    });
-    assert.equal(second.statusCode, 200);
-    assert.equal(second.json.ok, true);
-    assert.equal(second.json.duplicate, true);
-    assert.equal(sentCount, 1);
+    store.reset('g1');
+    assert.equal(store.get('g1').features.scheduling, true);
   } finally {
-    if (fs.existsSync(tmpFile)) fs.unlinkSync(tmpFile);
+    if (fs.existsSync(file)) fs.unlinkSync(file);
   }
 });
 
-test('Instagram defaults target @hoshizoramaid and Hoshizora channel', () => {
-  const def = getDefaultInstagramState();
-  assert.equal(def.username, 'hoshizoramaid');
-  assert.equal(def.channelId, config.channels.announcements.hoshizora);
+test('/config command is registered for admins only with expected subcommands', () => {
+  const cfg = commands.find(c => c.name === 'config');
+  assert.ok(cfg);
+  assert.equal(cfg.default_member_permissions, String(PermissionFlagsBits.ManageGuild));
+  assert.deepEqual(cfg.options.map(o => o.name), ['ver', 'canales', 'staff', 'predeterminados', 'funciones', 'restablecer']);
+  const fnChoices = cfg.options.find(o => o.name === 'funciones').options[0].choices.map(c => c.value);
+  assert.deepEqual(fnChoices.sort(), Object.keys(FEATURES).sort());
+});
+
+test('Config view shows one toggle button per feature reflecting its state', () => {
+  const settings = { ...require('../utils/settings').getDefaultSettings() };
+  settings.features = { ...settings.features, agentWorker: false };
+  const view = buildConfigView(settings, {});
+  assert.equal(view.components.length, 1);
+  const buttons = view.components[0].toJSON().components;
+  assert.equal(buttons.length, Object.keys(FEATURES).length);
+  assert.ok(buttons.length <= 5, 'Discord permite máximo 5 botones por fila');
+  const agentBtn = buttons.find(b => b.custom_id === 'cfg_toggle:agentWorker');
+  assert.equal(agentBtn.style, 2); // Secondary = apagado
+  assert.equal(buttons.find(b => b.custom_id === 'cfg_toggle:panel').style, 3); // Success = encendido
+});
+
+test('Guild settings drive new drafts, footer, schedule button and staff access', () => {
+  const guildId = 'guild_cfg_1';
+  resetGuildSettings(guildId);
+  updateGuildSettings(guildId, {
+    announcementChannel: 'chan_99',
+    defaultMention: null,
+    defaultStyle: 'alert',
+    footerText: '☕ Hoshizora Maid Café',
+    staffRoles: ['role_staff'],
+    features: { scheduling: false }
+  });
+
+  const st = getDefaultState(guildId);
+  assert.equal(st.targetChannel, 'chan_99');
+  assert.equal(st.mention, null);
+  assert.equal(st.color, '#FF2A6D');
+  assert.equal(st.type, 'special');
+
+  const embed = buildEmbed({ ...st, title: 'Hola', description: 'Mundo' }).toJSON();
+  assert.equal(embed.footer.text, '☕ Hoshizora Maid Café');
+
+  const rows = buildDashboardComponents(st, 'es', { id: guildId, channels: { cache: new Map() } });
+  const scheduleBtn = rows[3].toJSON().components.find(b => b.custom_id === 'db_btn_schedule');
+  assert.equal(scheduleBtn.disabled, true);
+
+  const noPerms = new PermissionsBitField(0n);
+  const base = { guildId, channelId: 'random', memberPermissions: noPerms };
+  assert.equal(canUseAnnouncements({ ...base, member: { roles: ['role_staff'] } }), true);
+  assert.equal(canUseAnnouncements({ ...base, member: { roles: ['otro'] } }), false);
+  assert.equal(
+    canUseAnnouncements({ ...base, member: { roles: [] }, memberPermissions: new PermissionsBitField(PermissionFlagsBits.ManageMessages) }),
+    true
+  );
+
+  // Sin config, comportamiento original intacto
+  assert.equal(getDefaultState().type, 'promotional');
+  resetGuildSettings(guildId);
+});
+
+test('/config toggle button flips a feature and rejects non-admins', async () => {
+  const guildId = 'guild_cfg_2';
+  resetGuildSettings(guildId);
+  const makeButton = perms => {
+    const calls = {};
+    return {
+      calls,
+      guildId,
+      customId: 'cfg_toggle:panel',
+      memberPermissions: new PermissionsBitField(perms),
+      isChatInputCommand: () => false,
+      isButton: () => true,
+      reply: async p => { calls.reply = p; },
+      update: async p => { calls.update = p; }
+    };
+  };
+
+  const denied = makeButton(0n);
+  assert.equal(await handleConfigInteraction(denied), true);
+  assert.match(denied.calls.reply.content, /Gestionar servidor/);
+  assert.equal(require('../utils/settings').isFeatureEnabled(guildId, 'panel'), true);
+
+  const admin = makeButton(PermissionFlagsBits.ManageGuild);
+  await handleConfigInteraction(admin);
+  assert.ok(admin.calls.update);
+  assert.equal(require('../utils/settings').isFeatureEnabled(guildId, 'panel'), false);
+
+  const notConfig = { isChatInputCommand: () => true, commandName: 'hz', isButton: () => false };
+  assert.equal(await handleConfigInteraction(notConfig), false);
+  resetGuildSettings(guildId);
+});
+
+test('/config slash subcommands update channels, staff roles, defaults, features and reset', async () => {
+  const { getGuildSettings } = require('../utils/settings');
+  const guildId = 'guild_cfg_3';
+  resetGuildSettings(guildId);
+
+  const runSub = async (sub, opts = {}) => {
+    const calls = {};
+    const interaction = {
+      guildId,
+      commandName: 'config',
+      memberPermissions: new PermissionsBitField(PermissionFlagsBits.ManageGuild),
+      isChatInputCommand: () => true,
+      isButton: () => false,
+      options: {
+        getSubcommand: () => sub,
+        getChannel: k => opts[k] ?? null,
+        getRole: k => opts[k] ?? null,
+        getString: k => opts[k] ?? null,
+        getInteger: k => opts[k] ?? null,
+        getBoolean: k => opts[k] ?? null
+      },
+      reply: async p => { calls.reply = p; }
+    };
+    assert.equal(await handleConfigInteraction(interaction), true);
+    return calls.reply;
+  };
+
+  await runSub('canales', { anuncios: { id: 'ch_ann' }, comandos: { id: 'ch_cmd' } });
+  assert.equal(getGuildSettings(guildId).announcementChannel, 'ch_ann');
+  assert.equal(getGuildSettings(guildId).commandChannel, 'ch_cmd');
+
+  await runSub('staff', { accion: 'add', rol: { id: 'r_mod' } });
+  await runSub('staff', { accion: 'add', rol: { id: 'r_maid' } });
+  assert.deepEqual(getGuildSettings(guildId).staffRoles, ['r_mod', 'r_maid']);
+
+  await runSub('staff', { accion: 'remove', rol: { id: 'r_mod' } });
+  assert.deepEqual(getGuildSettings(guildId).staffRoles, ['r_maid']);
+
+  await runSub('staff', { accion: 'clear' });
+  assert.deepEqual(getGuildSettings(guildId).staffRoles, []);
+
+  await runSub('predeterminados', {
+    mencion: 'here',
+    estilo: 'maid',
+    footer: 'Footer personalizado',
+    zona_horaria: -3
+  });
+  let s = getGuildSettings(guildId);
+  assert.equal(s.defaultMention, '@here');
+  assert.equal(s.defaultStyle, 'maid');
+  assert.equal(s.footerText, 'Footer personalizado');
+  assert.equal(s.tzOffset, -3);
+
+  await runSub('predeterminados', { footer: 'ninguno' });
+  assert.equal(getGuildSettings(guildId).footerText, null);
+
+  await runSub('funciones', { funcion: 'agentWorker', activa: false });
+  assert.equal(getGuildSettings(guildId).features.agentWorker, false);
+
+  await runSub('restablecer', { confirmar: false });
+  assert.equal(getGuildSettings(guildId).announcementChannel, 'ch_ann');
+
+  await runSub('restablecer', { confirmar: true });
+  s = getGuildSettings(guildId);
+  assert.equal(s.announcementChannel, null);
+  assert.equal(s.commandChannel, null);
+  assert.equal(s.defaultMention, '@everyone');
+  assert.equal(s.defaultStyle, null);
+  assert.equal(s.tzOffset, null);
+  assert.equal(s.features.agentWorker, true);
+
+  resetGuildSettings(guildId);
 });
